@@ -379,9 +379,18 @@ class GardaObservability:
 
             # A block is counted once per incident, and only when nftables
             # confirms that the attacker is actually present in the set.
+            # Satu blokir = satu insiden. Kalau blokir milik case sebelumnya masih
+            # aktif (ESP32 sudah pulih, lalu penyerang memicu case baru dan
+            # blokir diperbarui), itu kelanjutan insiden yang sama: jangan
+            # catat AUTO_BLOCK kedua; perpanjangan tetap milik case pemilik.
+            block_owned_elsewhere = (
+                old_block is True and owning_block_case_id
+                and owning_block_case_id != current_case_id
+            )
             if (
                 current_case_id and action == 'BLOCKED' and block_status is True
                 and state.get('last_auto_block_case_id') != current_case_id
+                and not block_owned_elsewhere
             ):
                 to_emit.append(('AUTO_BLOCK', current_case_id, {
                     'src_ip': src_ip, 'target_ip': target_ip,

@@ -955,7 +955,7 @@ def _bar(current, total, width=10, filled="█", empty="░"):
     return f"[{filled * filled_n}{empty * (width - filled_n)}] {current}/{total}"
 
 def _color_action(action):
-    a = str(action)
+    a = str(action).replace("IGNORED_UNBLOCKED", "IGNORED+UNBLK")
     if a.startswith("BLOCK"):
         return f"{RE}{BO}{a}{R}"
     if a.startswith("IGNORED"):
@@ -1049,10 +1049,11 @@ def print_ids_box(waktu, interval_ms, rtt_ms, jitter_ms, packet_rate,
         f"{YE}└{R} {'Net Health':<15}: {color_net_health(network_health)}",
         "",
         f"{BO}{RE}IPS RESPONSE{R}",
-        f"{YE}├{R} Action          : {_color_action(_ips_action_now)}",
-        f"{YE}├{R} IPS Counter     : {_bar(_ips_ctr_now, IPS_ATTACK_THRESHOLD)}",
-        f"{YE}└{R} Penguji→ESP32   : {WHI}{_flow_now.get('observe_pps', '-')} pps{R}"
-        + (f" {RE}(drop {_flow_now.get('drop_pps')}){R}" if _flow_now.get('drop_pps') else ""),
+        f"{YE}├{R} Aksi    : {_color_action(_ips_action_now)}",
+        f"{YE}├{R} Counter : {WHI}{_ips_ctr_now}/{IPS_ATTACK_THRESHOLD}{R}",
+        f"{YE}├{R} Trafik  : {WHI}{_flow_now.get('observe_pps', 0):.0f} pps{R}",
+        f"{YE}└{R} Dibuang : "
+        + (f"{RE}{_flow_now.get('drop_pps', 0):.0f} pps{R}" if _flow_now.get('drop_pps') else f"{GR}0 pps{R}"),
     ]
 
     normal_rate = (out_normal / out_total * 100.0) if out_total else 0.0
@@ -1072,9 +1073,10 @@ def print_ids_box(waktu, interval_ms, rtt_ms, jitter_ms, packet_rate,
         f"{YE}└{R} Pi Memory        : {color_res(pi_mem)}",
         "",
         f"{BO}{MA}ALERT & DATASET{R}",
-        f"{YE}├{R} Telegram         : {_tg_text}",
-        f"{YE}├{R} Label / Run      : {WHI}{current_label.upper()}{R} {current_run_id or ''}",
-        f"{YE}└{R} Source IP        : {WHI}{src_ip_display}{R}",
+        f"{YE}├{R} Telegram : {_tg_text}",
+        f"{YE}├{R} Label    : {WHI}{current_label.upper()}{R}",
+        f"{YE}├{R} Run      : {WHI}{(current_run_id or '-')[-13:]}{R}",
+        f"{YE}└{R} Src IP   : {WHI}{src_ip_display}{R}",
     ]
 
     header_left  = f"{BO}{CY} STATEFUL IDS MONITOR{R}"
@@ -1320,7 +1322,7 @@ def terima_data():
         pi_cpu=pi_cpu_now, pi_mem=pi_mem_now,
         http_success_rate=http_success_rate, communication_loss=communication_loss,
         timeout_rate=timeout_rate, network_health=network_health,
-        src_ip_display=f"{src_ip} ({attribution})",
+        src_ip_display=f"{src_ip} ({ {'registration': 'reg'}.get(attribution, attribution)})",
     )
 
     row = {

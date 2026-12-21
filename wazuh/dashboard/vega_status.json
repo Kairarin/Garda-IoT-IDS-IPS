@@ -1,11 +1,50 @@
 {
   "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
-  "title": {
-    "text": "Status terakhir dari Raspberry Pi",
-    "anchor": "start"
+  "autosize": {
+    "type": "fit",
+    "contains": "padding"
   },
-  "autosize": "none",
-  "padding": 10,
+  "padding": {
+    "left": 6,
+    "right": 6,
+    "top": 6,
+    "bottom": 6
+  },
+  "config": {
+    "background": "#070b16",
+    "view": {
+      "stroke": null
+    },
+    "font": "JetBrains Mono, Consolas, Menlo, monospace",
+    "axis": {
+      "domainColor": "#16213a",
+      "gridColor": "#16213a",
+      "tickColor": "#16213a",
+      "labelColor": "#8fa3c7",
+      "labelFont": "JetBrains Mono, Consolas, Menlo, monospace",
+      "labelFontSize": 10,
+      "titleColor": "#8fa3c7",
+      "titleFont": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "legend": {
+      "labelColor": "#8fa3c7",
+      "titleColor": "#8fa3c7",
+      "labelFont": "JetBrains Mono, Consolas, Menlo, monospace",
+      "titleFont": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "title": {
+      "color": "#e6f1ff",
+      "font": "JetBrains Mono, Consolas, Menlo, monospace",
+      "fontSize": 12,
+      "anchor": "start"
+    },
+    "text": {
+      "font": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "kibana": {
+      "hideWarnings": true
+    }
+  },
   "data": {
     "url": {
       "index": "wazuh-alerts-*",
@@ -52,58 +91,137 @@
       "as": "d"
     },
     {
-      "calculate": "['Waktu sampel   : ' + timeFormat(toDate(datum._source.timestamp), '%d %b %H:%M:%S'),'State IDS      : ' + datum.d.final_state,'Counter IDS    : ' + datum.d.attack_counter + '/' + datum.d.attack_threshold + '   IPS: ' + datum.d.ips_counter + '/' + datum.d.ips_threshold,'Aksi IPS       : ' + (datum.d.ips_action || '-') + (datum.d.block_active == 'true' ? '  (blokir aktif)' : ''),'Source IP      : ' + datum.d.src_ip + '  (atribusi: ' + (datum.d.attribution || '-') + ')','Lalu lintas    : ' + (datum.d.flow_pps || '-') + ' pps, dibuang ' + (datum.d.dropped_pps || '-') + ' pps','RTT / interval : ' + datum.d.rtt_ms + ' ms / ' + datum.d.interval_ms + ' ms','Label dataset  : ' + (datum.d.label || '-') + ' ' + (datum.d.run_id || '')]",
-      "as": "lines"
+      "calculate": "timeFormat(toDate(datum._source.timestamp), '%H:%M:%S')",
+      "as": "jam"
+    },
+    {
+      "calculate": "[{k:'STATE IDS', v: datum.d.final_state || '-', tone: indexof(['CONFIRMED DOS ATTACK','DOS ATTACK IN PROGRESS'], datum.d.final_state) >= 0 ? 'bad' : (datum.d.final_state == 'NORMAL' ? 'ok' : 'warn')},{k:'AKSI IPS', v: (datum.d.ips_action || 'IDLE'), tone: datum.d.block_active == 'true' ? 'bad' : 'ok'},{k:'PENYERANG', v: (datum.d.src_ip && datum.d.src_ip != 'unknown') ? datum.d.src_ip : 'tidak ada', tone: (datum.d.src_ip && datum.d.src_ip != 'unknown') ? 'bad' : 'ok'},{k:'TRAFIK DIBUANG', v: format(toNumber(datum.d.dropped_pps || 0), '.1f') + ' pps', tone: toNumber(datum.d.dropped_pps || 0) > 0 ? 'bad' : 'ok'},{k:'RTT / JITTER', v: datum.d.rtt_ms + ' / ' + datum.d.jitter_ms + ' ms', tone: toNumber(datum.d.rtt_ms) > 200 ? 'warn' : 'ok'},{k:'COUNTER IDS / IPS', v: datum.d.attack_counter + '/' + datum.d.attack_threshold + '  ' + datum.d.ips_counter + '/' + datum.d.ips_threshold, tone: toNumber(datum.d.attack_counter) > 0 ? 'warn' : 'ok'},{k:'SAMPEL TERAKHIR', v: datum.jam, tone: 'ok'}]",
+      "as": "cards"
     },
     {
       "flatten": [
-        "lines"
+        "cards"
       ]
     },
     {
-      "window": [
-        {
-          "op": "row_number",
-          "as": "row"
-        }
-      ]
+      "calculate": "datum.cards.k",
+      "as": "k"
+    },
+    {
+      "calculate": "datum.cards.v",
+      "as": "v"
+    },
+    {
+      "calculate": "datum.cards.tone",
+      "as": "tone"
     }
   ],
-  "width": 420,
-  "height": 200,
-  "config": {
-    "view": {
-      "stroke": null
-    },
-    "axis": {
-      "grid": false
-    }
-  },
-  "mark": {
-    "type": "text",
-    "align": "left",
-    "baseline": "top",
-    "font": "monospace",
-    "fontSize": 13
-  },
   "encoding": {
     "x": {
-      "value": 4
-    },
-    "y": {
-      "field": "row",
-      "type": "ordinal",
-      "axis": null
-    },
-    "text": {
-      "field": "lines"
-    },
-    "color": {
-      "condition": {
-        "test": "indexof(datum.lines, 'ATTACK') >= 0 || indexof(datum.lines, 'BLOCK') >= 0",
-        "value": "#e5484d"
-      },
-      "value": "#c9d1d9"
+      "field": "k",
+      "type": "nominal",
+      "sort": null,
+      "axis": null,
+      "scale": {
+        "paddingInner": 0.08,
+        "paddingOuter": 0.02
+      }
     }
-  }
+  },
+  "layer": [
+    {
+      "mark": {
+        "type": "rect",
+        "cornerRadius": 6,
+        "fill": "#0d1528",
+        "strokeWidth": 1.5
+      },
+      "encoding": {
+        "y": {
+          "value": 0
+        },
+        "y2": {
+          "value": {
+            "expr": "height"
+          }
+        },
+        "stroke": {
+          "field": "tone",
+          "type": "nominal",
+          "legend": null,
+          "scale": {
+            "domain": [
+              "ok",
+              "warn",
+              "bad"
+            ],
+            "range": [
+              "#155e75",
+              "#a16207",
+              "#ff3b5c"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "mark": {
+        "type": "text",
+        "align": "center",
+        "fontSize": 11,
+        "letterSpacing": 1.5,
+        "color": "#8fa3c7",
+        "dy": -14
+      },
+      "encoding": {
+        "y": {
+          "value": {
+            "expr": "height/2"
+          }
+        },
+        "text": {
+          "field": "k"
+        }
+      }
+    },
+    {
+      "mark": {
+        "type": "text",
+        "align": "center",
+        "fontSize": 17,
+        "fontWeight": "bold",
+        "dy": 10,
+        "limit": {
+          "expr": "width/7 - 16"
+        }
+      },
+      "encoding": {
+        "y": {
+          "value": {
+            "expr": "height/2"
+          }
+        },
+        "text": {
+          "field": "v"
+        },
+        "color": {
+          "field": "tone",
+          "type": "nominal",
+          "legend": null,
+          "scale": {
+            "domain": [
+              "ok",
+              "warn",
+              "bad"
+            ],
+            "range": [
+              "#22d3ee",
+              "#facc15",
+              "#ff3b5c"
+            ]
+          }
+        }
+      }
+    }
+  ]
 }

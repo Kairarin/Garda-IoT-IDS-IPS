@@ -1252,19 +1252,21 @@ def terima_data():
     src_ip = "unknown"
     attribution = "none"
 
-    # Tentukan source IP hanya dari klien uji yang terdaftar.
-    if final_st in ("CONFIRMED DOS ATTACK", "DOS ATTACK IN PROGRESS",
-                    "RECOVERY MONITORING", "UNDER MONITORING"):
+    # Atribusi flow berlaku di state apa pun: saat blokir aktif ESP32 sudah
+    # pulih (state NORMAL), tetapi penyerang masih terlihat (dan dibuang) di
+    # firewall. Atribusi registrasi hanya dipakai saat state serangan.
+    flow_ip, _flow_info = flow_attribution()
+    if flow_ip:
+        # Lalu lintas penguji -> ESP32 benar-benar terlihat di firewall.
+        src_ip = flow_ip
+        attribution = "flow"
+    elif final_st in ("CONFIRMED DOS ATTACK", "DOS ATTACK IN PROGRESS",
+                      "RECOVERY MONITORING", "UNDER MONITORING"):
         with ids_test_state_lock:
             registered_ip = ids_test_source_ip
             registered_at = ids_test_registered_at
 
-        flow_ip, _flow_info = flow_attribution()
-        if flow_ip:
-            # Lalu lintas penguji -> ESP32 benar-benar terlihat di firewall.
-            src_ip = flow_ip
-            attribution = "flow"
-        elif (
+        if (
             registered_ip
             and time.monotonic() - registered_at <= IDS_TEST_TTL_SECONDS
         ):

@@ -7,13 +7,13 @@ Jalankan:  python3 wazuh/dashboard/build_dashboard.py
 Impor   :  Wazuh Dashboard -> Dashboards Management -> Saved objects -> Import
            (atau otomatis oleh deploy/install_wazuh.sh)
 
-Isi dashboard "GARDA-IoT · SOC near real-time" (refresh 5 detik, 15 menit):
-  - Status terakhir (state IDS, aksi IPS, IP penyerang, atribusi, label)
-  - Grafik telemetri real-time: interval, RTT, jitter, packet rate
-    (titik merah = sampel saat serangan)
-  - Jumlah event keamanan (DoS confirmed, auto block, IGNORE, Telegram, ...)
-  - Catatan insiden (tabel event lengkap dengan case_id, IP, aksi)
-  - Telemetri mentah (tabel)
+Isi dashboard "GARDA-IoT · SOC near real-time" (tema HUD gelap, refresh 5 detik, 15 menit):
+  - Kartu status live (state IDS, aksi IPS, penyerang, trafik dibuang, RTT, counter)
+  - Empat grafik telemetri: interval, RTT, jitter, packet rate
+    (titik merah/oranye = sampel saat state serangan). Sengaja tanpa "facet":
+    versi facet lama tampil kosong di Wazuh Dashboard.
+  - Timeline insiden dan jumlah event keamanan
+  - Catatan insiden (tanpa ANOMALY_*/STATE_TRANSITION) dan telemetri mentah (tabel)
 
 Semua angka di Wazuh tersimpan sebagai teks (data.*), jadi grafik memakai
 Vega dan mengubahnya ke angka di dalam spesifikasi (tanpa mengubah mapping
@@ -50,73 +50,207 @@ def vega_vis(vid, title, spec, description=""):
     }
 
 
+# ── Tema "HUD" gelap untuk semua panel Vega ────────────────────────────────
+BG = "#070b16"
+GRID = "#16213a"
+TEXT = "#8fa3c7"
+CYAN = "#22d3ee"
+RED = "#ff3b5c"
+MONO = "JetBrains Mono, Consolas, Menlo, monospace"
+FIT = {"type": "fit", "contains": "padding"}
+
+THEME = {
+    "background": BG,
+    "view": {"stroke": None},
+    "font": MONO,
+    "axis": {"domainColor": GRID, "gridColor": GRID, "tickColor": GRID,
+             "labelColor": TEXT, "labelFont": MONO, "labelFontSize": 10,
+             "titleColor": TEXT, "titleFont": MONO},
+    "legend": {"labelColor": TEXT, "titleColor": TEXT, "labelFont": MONO, "titleFont": MONO},
+    "title": {"color": "#e6f1ff", "font": MONO, "fontSize": 12, "anchor": "start"},
+    "text": {"font": MONO},
+    # Saat belum ada data di rentang waktu, Vega memberi peringatan "Infinite
+    # extent" yang tampil sebagai banner merah. Itu bukan error, jadi disembunyikan.
+    "kibana": {"hideWarnings": True},
+}
+
 STATE_COLORS = {
     "domain": ["NORMAL", "SUSPICIOUS", "UNDER MONITORING", "CONFIRMED DOS ATTACK",
                "DOS ATTACK IN PROGRESS", "RECOVERY MONITORING", "ML NOT READY"],
-    "range": ["#3fb68b", "#e0b341", "#f08c3a", "#e5484d", "#b3262b", "#4c9ee8", "#8a8f98"],
+    "range": ["#2dd4bf", "#facc15", "#fb923c", "#ff3b5c", "#e11d48", "#60a5fa", "#64748b"],
 }
+ATTACK_STATES = ["CONFIRMED DOS ATTACK", "DOS ATTACK IN PROGRESS"]
 
-# ── 1. Telemetri real-time ──────────────────────────────────────────────────
-telemetry_spec = {
-    "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
-    "title": {"text": "Telemetri ESP32 (real-time)", "anchor": "start"},
-    "autosize": "none",
-    "padding": 10,
-    "data": {
+
+def es_hits(query_must, size, source, order="asc"):
+    return {
         "url": {
             "index": INDEX,
             "body": {
-                "size": 4000,
-                "query": time_range([{"term": {"rule.id": "100151"}}]),
-                "sort": [{"timestamp": {"order": "asc"}}],
-                "_source": ["timestamp", "data.interval_ms", "data.rtt_ms", "data.jitter_ms",
-                            "data.packet_rate_pps", "data.final_state", "data.src_ip"],
+                "size": size,
+                "query": time_range(query_must),
+                "sort": [{"timestamp": {"order": order}}],
+                "_source": source,
             },
         },
         "format": {"property": "hits.hits"},
-    },
+    }
+
+
+# ── 1. Kartu status (HUD) ──────────────────────────────────────────────────
+# Satu sampel telemetri terbaru -> 6 kartu. Warna nilai mengikuti tingkat bahaya.
+CARD_EXPR = (
+    "["
+    "{k:'STATE IDS', v: d.final_state || '-', tone: indexof(['CONFIRMED DOS ATTACK','DOS ATTACK IN PROGRESS'], d.final_state) >= 0 ? 'bad' : (d.final_state == 'NORMAL' ? 'ok' : 'warn')},"
+    "{k:'AKSI IPS', v: (d.ips_action || 'IDLE'), tone: d.block_active == 'true' ? 'bad' : 'ok'},"
+    "{k:'PENYERANG', v: (d.src_ip && d.src_ip != 'unknown') ? d.src_ip : 'tidak ada', tone: (d.src_ip && d.src_ip != 'unknown') ? 'bad' : 'ok'},"
+    "{k:'TRAFIK DIBUANG', v: format(toNumber(d.dropped_pps || 0), '.1f') + ' pps', tone: toNumber(d.dropped_pps || 0) > 0 ? 'bad' : 'ok'},"
+    "{k:'RTT / JITTER', v: d.rtt_ms + ' / ' + d.jitter_ms + ' ms', tone: toNumber(d.rtt_ms) > 200 ? 'warn' : 'ok'},"
+    "{k:'COUNTER IDS / IPS', v: d.attack_counter + '/' + d.attack_threshold + '  ' + d.ips_counter + '/' + d.ips_threshold, tone: toNumber(d.attack_counter) > 0 ? 'warn' : 'ok'},"
+    "{k:'SAMPEL TERAKHIR', v: JAM, tone: 'ok'}"
+    "]"
+)
+status_spec = {
+    "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+    "autosize": FIT,
+    "padding": {"left": 6, "right": 6, "top": 6, "bottom": 6},
+    "config": THEME,
+    "data": es_hits([{"term": {"rule.id": "100151"}}], 1, ["timestamp", "data"], order="desc"),
     "transform": [
-        {"calculate": "toDate(datum._source.timestamp)", "as": "t"},
-        {"calculate": "datum._source.data.final_state || 'UNKNOWN'", "as": "state"},
-        {"calculate": "toNumber(datum._source.data.interval_ms)", "as": "Interval (ms)"},
-        {"calculate": "toNumber(datum._source.data.rtt_ms)", "as": "RTT (ms)"},
-        {"calculate": "toNumber(datum._source.data.jitter_ms)", "as": "Jitter (ms)"},
-        {"calculate": "toNumber(datum._source.data.packet_rate_pps)", "as": "Packet rate (pps)"},
-        {"fold": ["Interval (ms)", "RTT (ms)", "Jitter (ms)", "Packet rate (pps)"], "as": ["metric", "value"]},
-        {"filter": "isValid(datum.value)"},
+        {"calculate": "datum._source.data", "as": "d"},
+        {"calculate": "timeFormat(toDate(datum._source.timestamp), '%H:%M:%S')", "as": "jam"},
+        {"calculate": CARD_EXPR.replace("d.", "datum.d.").replace("JAM", "datum.jam"), "as": "cards"},
+        {"flatten": ["cards"]},
+        {"calculate": "datum.cards.k", "as": "k"},
+        {"calculate": "datum.cards.v", "as": "v"},
+        {"calculate": "datum.cards.tone", "as": "tone"},
     ],
-    "facet": {"row": {"field": "metric", "type": "nominal", "title": None,
-                      "sort": ["Interval (ms)", "RTT (ms)", "Jitter (ms)", "Packet rate (pps)"],
-                      "header": {"labelAngle": 0, "labelAlign": "left", "labelFontWeight": "bold"}}},
-    "spec": {
-        "width": 1100, "height": 90,
-        "layer": [
-            {"mark": {"type": "line", "strokeWidth": 1.5, "color": "#62a8e8"},
-             "encoding": {"x": {"field": "t", "type": "temporal", "title": None,
-                                "axis": {"format": "%H:%M:%S"}},
-                          "y": {"field": "value", "type": "quantitative", "title": None}}},
-            {"mark": {"type": "point", "filled": True, "size": 22},
-             "encoding": {"x": {"field": "t", "type": "temporal"},
-                          "y": {"field": "value", "type": "quantitative"},
-                          "color": {"field": "state", "type": "nominal", "title": "State IDS",
-                                    "scale": STATE_COLORS},
-                          "tooltip": [{"field": "t", "type": "temporal", "format": "%H:%M:%S", "title": "Waktu"},
-                                      {"field": "metric"}, {"field": "value"}, {"field": "state"},
-                                      {"field": "_source.data.src_ip", "title": "Source IP"}]}},
-        ],
-    },
-    "resolve": {"scale": {"y": "independent"}},
+    "encoding": {"x": {"field": "k", "type": "nominal", "sort": None, "axis": None,
+                       "scale": {"paddingInner": 0.08, "paddingOuter": 0.02}}},
+    "layer": [
+        {"mark": {"type": "rect", "cornerRadius": 6, "fill": "#0d1528", "strokeWidth": 1.5},
+         "encoding": {"y": {"value": 0}, "y2": {"value": {"expr": "height"}},
+                      "stroke": {"field": "tone", "type": "nominal", "legend": None,
+                                 "scale": {"domain": ["ok", "warn", "bad"],
+                                           "range": ["#155e75", "#a16207", RED]}}}},
+        {"mark": {"type": "text", "align": "center", "fontSize": 11, "letterSpacing": 1.5,
+                  "color": TEXT, "dy": -14},
+         "encoding": {"y": {"value": {"expr": "height/2"}}, "text": {"field": "k"}}},
+        {"mark": {"type": "text", "align": "center", "fontSize": 17, "fontWeight": "bold", "dy": 10,
+                  "limit": {"expr": "width/7 - 16"}},
+         "encoding": {"y": {"value": {"expr": "height/2"}}, "text": {"field": "v"},
+                      "color": {"field": "tone", "type": "nominal", "legend": None,
+                                "scale": {"domain": ["ok", "warn", "bad"],
+                                          "range": [CYAN, "#facc15", RED]}}}},
+    ],
 }
 
-# ── 2. Jumlah event keamanan ───────────────────────────────────────────────
+# ── 2. Telemetri real-time: satu panel per metrik ──────────────────────────
+TELEMETRY_SOURCE = ["timestamp", "data.interval_ms", "data.rtt_ms", "data.jitter_ms",
+                    "data.packet_rate_pps", "data.final_state", "data.src_ip"]
+
+
+def metric_spec(field, label, unit, color):
+    return {
+        "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+        "autosize": FIT,
+        "padding": {"left": 4, "right": 10, "top": 8, "bottom": 4},
+        "config": THEME,
+        "title": {"text": label, "subtitle": unit, "subtitleColor": "#475569",
+                  "subtitleFont": MONO, "subtitleFontSize": 10},
+        "data": es_hits([{"term": {"rule.id": "100151"}}], 3000, TELEMETRY_SOURCE),
+        "transform": [
+            {"calculate": "toDate(datum._source.timestamp)", "as": "t"},
+            {"calculate": f"toNumber(datum._source.data.{field})", "as": "v"},
+            {"calculate": "datum._source.data.final_state || 'UNKNOWN'", "as": "state"},
+            {"calculate": "datum._source.data.src_ip", "as": "src"},
+            {"filter": "isValid(datum.v) && isFinite(datum.v)"},
+        ],
+        "encoding": {
+            "x": {"field": "t", "type": "temporal", "title": None,
+                  "axis": {"format": "%H:%M", "grid": False, "tickCount": 5, "labelOverlap": True}},
+            "y": {"field": "v", "type": "quantitative", "title": None,
+                  "axis": {"tickCount": 4, "grid": True}, "scale": {"zero": True}},
+        },
+        "layer": [
+            {"mark": {"type": "area", "interpolate": "monotone", "line": False, "opacity": 0.9,
+                      "color": {"gradient": "linear", "x1": 1, "y1": 1, "x2": 1, "y2": 0,
+                                "stops": [{"offset": 0, "color": BG},
+                                          {"offset": 1, "color": color + "55"}]}}},
+            {"mark": {"type": "line", "interpolate": "monotone", "strokeWidth": 1.6, "color": color}},
+            {"transform": [{"filter": {"field": "state", "oneOf": ATTACK_STATES + ["UNDER MONITORING"]}}],
+             "mark": {"type": "circle", "size": 26, "opacity": 0.95},
+             "encoding": {"color": {"field": "state", "type": "nominal", "legend": None,
+                                    "scale": STATE_COLORS}}},
+            {"mark": {"type": "rule", "color": "#334155", "strokeDash": [3, 3]},
+             "params": [{"name": "hover", "select": {"type": "point", "on": "mouseover", "nearest": True,
+                                                     "clear": "mouseout", "encodings": ["x"]}}],
+             "encoding": {"opacity": {"condition": {"param": "hover", "empty": False, "value": 1},
+                                      "value": 0},
+                          "tooltip": [{"field": "t", "type": "temporal", "format": "%H:%M:%S", "title": "Waktu"},
+                                      {"field": "v", "title": label},
+                                      {"field": "state", "title": "State"},
+                                      {"field": "src", "title": "Source IP"}]}},
+        ],
+    }
+
+
+METRICS = [
+    ("interval_ms", "INTERVAL", "ms antar sampel ESP32", "#22d3ee"),
+    ("rtt_ms", "RTT", "ms ke /health Pi", "#a78bfa"),
+    ("jitter_ms", "JITTER", "ms", "#f472b6"),
+    ("packet_rate_pps", "PACKET RATE", "pps ke ESP32", "#34d399"),
+]
+metric_specs = {f: metric_spec(f, l, u, c) for f, l, u, c in METRICS}
+
+# ── 3. Timeline insiden ────────────────────────────────────────────────────
 EVENTS = ["DOS_CONFIRMED", "AUTO_BLOCK", "BLOCK_EXTENDED", "BLOCK_EXPIRED", "IGNORE_APPLIED",
           "EXPIRED_NO_ACTION", "TELEGRAM_ALERT_SENT", "TELEGRAM_ALERT_FAILED", "AUTO_BLOCK_FAILED",
           "RECOVERY_COMPLETE"]
+EVENT_COLORS = ["#ff3b5c", "#e11d48", "#fb923c", "#64748b", "#facc15",
+                "#eab308", "#2dd4bf", "#f43f5e", "#9f1239", "#60a5fa"]
+timeline_spec = {
+    "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+    "autosize": FIT,
+    "padding": {"left": 4, "right": 12, "top": 8, "bottom": 4},
+    "config": THEME,
+    "title": {"text": "TIMELINE INSIDEN", "subtitle": "setiap titik = satu event keamanan",
+              "subtitleColor": "#475569", "subtitleFont": MONO, "subtitleFontSize": 10},
+    "data": es_hits([{"term": {"rule.groups": "garda_iot"}}, {"terms": {"data.event_name": EVENTS}}],
+                    500, ["timestamp", "data.event_name", "data.case_id", "data.src_ip", "rule.id"]),
+    "transform": [
+        {"calculate": "toDate(datum._source.timestamp)", "as": "t"},
+        {"calculate": "datum._source.data.event_name", "as": "ev"},
+        {"calculate": "datum._source.data.case_id", "as": "case"},
+        {"calculate": "datum._source.data.src_ip", "as": "src"},
+    ],
+    "encoding": {
+        "x": {"field": "t", "type": "temporal", "title": None,
+              "axis": {"format": "%H:%M:%S", "grid": True, "tickCount": 6, "labelOverlap": True}},
+        "y": {"field": "ev", "type": "nominal", "title": None, "sort": EVENTS,
+              "scale": {"domain": EVENTS}, "axis": {"grid": True, "labelLimit": 220}},
+    },
+    "layer": [
+        {"mark": {"type": "circle", "size": 160, "opacity": 0.18},
+         "encoding": {"color": {"field": "ev", "type": "nominal", "legend": None,
+                                "scale": {"domain": EVENTS, "range": EVENT_COLORS}}}},
+        {"mark": {"type": "circle", "size": 40, "opacity": 1},
+         "encoding": {"color": {"field": "ev", "type": "nominal", "legend": None,
+                                "scale": {"domain": EVENTS, "range": EVENT_COLORS}},
+                      "tooltip": [{"field": "t", "type": "temporal", "format": "%H:%M:%S", "title": "Waktu"},
+                                  {"field": "ev", "title": "Event"}, {"field": "case", "title": "Case"},
+                                  {"field": "src", "title": "Source IP"}]}},
+    ],
+}
+
+# ── 4. Jumlah event ────────────────────────────────────────────────────────
 counts_spec = {
     "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
-    "title": {"text": "Jumlah event (rentang waktu dashboard)", "anchor": "start"},
-    "autosize": "none",
-    "padding": 10,
+    "autosize": FIT,
+    "padding": {"left": 4, "right": 14, "top": 8, "bottom": 4},
+    "config": THEME,
+    "title": {"text": "JUMLAH EVENT", "subtitle": "dalam rentang waktu dashboard",
+              "subtitleColor": "#475569", "subtitleFont": MONO, "subtitleFontSize": 10},
     "data": {
         "url": {
             "index": INDEX,
@@ -129,89 +263,25 @@ counts_spec = {
         },
         "format": {"property": "aggregations.ev.buckets"},
     },
-    # Saat belum ada insiden, Vega memberi peringatan "Infinite extent" yang
-    # tampil sebagai banner. Sumbu sudah diberi domain tetap, jadi aman disembunyikan.
-    "config": {"kibana": {"hideWarnings": True}},
-    "width": 380,
-    "height": {"step": 22},
-    "layer": [
-        {"mark": {"type": "bar", "cornerRadiusEnd": 3},
-         # Domain tetap: tanpa insiden di rentang waktu, panel tetap menampilkan
-         # semua jenis event dengan nilai 0 (bukan peringatan "Infinite extent").
-         "encoding": {"y": {"field": "key", "type": "nominal", "sort": EVENTS, "title": None,
-                            "scale": {"domain": EVENTS}},
-                      "x": {"field": "doc_count", "type": "quantitative", "title": None,
-                            "stack": None, "scale": {"domain": {"unionWith": [0, 1]}}},
-                      "color": {"field": "key", "type": "nominal", "legend": None,
-                                "scale": {"domain": EVENTS,
-                                          "range": ["#e5484d", "#b3262b", "#f08c3a", "#8a8f98", "#e0b341",
-                                                    "#c9a23a", "#3fb68b", "#d6336c", "#7a1f1f", "#4c9ee8"]}}}},
-        {"mark": {"type": "text", "align": "left", "dx": 4},
-         "encoding": {"y": {"field": "key", "type": "nominal", "sort": EVENTS},
-                      "x": {"field": "doc_count", "type": "quantitative"},
-                      "text": {"field": "doc_count"}}},
-    ],
-}
-
-# ── 3. Status terakhir ─────────────────────────────────────────────────────
-status_spec = {
-    "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
-    "title": {"text": "Status terakhir dari Raspberry Pi", "anchor": "start"},
-    "autosize": "none",
-    "padding": 10,
-    "data": {
-        "url": {
-            "index": INDEX,
-            "body": {
-                "size": 1,
-                "query": time_range([{"term": {"rule.id": "100151"}}]),
-                "sort": [{"timestamp": {"order": "desc"}}],
-                "_source": ["timestamp", "data"],
-            },
-        },
-        "format": {"property": "hits.hits"},
-    },
-    "transform": [
-        {"calculate": "datum._source.data", "as": "d"},
-        {"calculate": "["
-                      "'Waktu sampel   : ' + timeFormat(toDate(datum._source.timestamp), '%d %b %H:%M:%S'),"
-                      "'State IDS      : ' + datum.d.final_state,"
-                      "'Counter IDS    : ' + datum.d.attack_counter + '/' + datum.d.attack_threshold"
-                      " + '   IPS: ' + datum.d.ips_counter + '/' + datum.d.ips_threshold,"
-                      "'Aksi IPS       : ' + (datum.d.ips_action || '-')"
-                      " + (datum.d.block_active == 'true' ? '  (blokir aktif)' : ''),"
-                      "'Source IP      : ' + datum.d.src_ip + '  (atribusi: ' + (datum.d.attribution || '-') + ')',"
-                      "'Lalu lintas    : ' + (datum.d.flow_pps || '-') + ' pps, dibuang ' + (datum.d.dropped_pps || '-') + ' pps',"
-                      "'RTT / interval : ' + datum.d.rtt_ms + ' ms / ' + datum.d.interval_ms + ' ms',"
-                      "'Label dataset  : ' + (datum.d.label || '-') + ' ' + (datum.d.run_id || '')"
-                      "]", "as": "lines"},
-        {"flatten": ["lines"]},
-        {"window": [{"op": "row_number", "as": "row"}]},
-    ],
-    "width": 420,
-    "height": 200,
-    "config": {"view": {"stroke": None}, "axis": {"grid": False}},
-    "mark": {"type": "text", "align": "left", "baseline": "top", "font": "monospace", "fontSize": 13},
+    # Domain tetap: tanpa insiden, semua jenis event tetap tampil dengan sumbu 0.
     "encoding": {
-        "x": {"value": 4},
-        "y": {"field": "row", "type": "ordinal", "axis": None},
-        "text": {"field": "lines"},
-        "color": {"condition": {"test": "indexof(datum.lines, 'ATTACK') >= 0 || indexof(datum.lines, 'BLOCK') >= 0",
-                                "value": "#e5484d"}, "value": "#c9d1d9"},
+        "y": {"field": "key", "type": "nominal", "sort": EVENTS, "title": None,
+              "scale": {"domain": EVENTS, "paddingInner": 0.35}, "axis": {"labelLimit": 220}},
+        "x": {"field": "doc_count", "type": "quantitative", "title": None, "stack": None,
+              "scale": {"domain": {"unionWith": [0, 1]}, "nice": True},
+              "axis": {"tickCount": 3, "grid": True, "format": "d"}},
     },
+    "layer": [
+        {"mark": {"type": "bar", "cornerRadiusEnd": 4},
+         "encoding": {"color": {"field": "key", "type": "nominal", "legend": None,
+                                "scale": {"domain": EVENTS, "range": EVENT_COLORS}}}},
+        {"mark": {"type": "text", "align": "left", "dx": 5, "color": "#e6f1ff", "fontWeight": "bold"},
+         "encoding": {"text": {"field": "doc_count"}}},
+    ],
 }
 
-MARKDOWN = """### GARDA-IoT · cara membaca dashboard
-
-* **Status terakhir**: sampel telemetri paling baru dari Raspberry Pi (diperbarui tiap 5 detik).
-* **Telemetri**: interval, RTT, jitter, dan packet rate dari ESP32. Titik **merah** = sampel saat state serangan.
-* **Jumlah event**: berapa kali DoS terkonfirmasi, auto block, blokir diperpanjang, IGNORE dari Telegram, dll.
-* **Catatan insiden**: setiap event dengan waktu, `case_id`, IP penyerang, dan aksi. Klik baris untuk detail.
-
-Rule: 100102 DoS confirmed · 100103 auto block · 100117 blokir diperpanjang · 100107 IGNORE ·
-100109 tanpa respons operator · 100105/100106 Telegram · 100151 telemetri.
+MARKDOWN = """**GARDA-IoT · cara membaca** — Kartu atas = sampel terbaru dari Raspberry Pi (merah = bahaya, kuning = waspada, biru = aman). Grafik telemetri: titik **merah/oranye** = sampel saat state serangan. Timeline = urutan DoS terkonfirmasi, auto block, blokir diperpanjang, Telegram, IGNORE, pemulihan. Rule: 100102 DoS · 100103 block · 100117 extended · 100107 IGNORE · 100105/100106 Telegram · 100151 telemetri.
 """
-
 
 def saved_search(sid, title, query, columns):
     return {
@@ -254,12 +324,14 @@ objects = [
         },
         "references": [],
     },
-    vega_vis("garda-vega-status", "GARDA · Status terakhir", status_spec),
+    vega_vis("garda-vega-status", "GARDA · Status live", status_spec),
+    *[vega_vis(f"garda-vega-{f.split('_')[0]}", f"GARDA · {l.title()}", metric_specs[f])
+      for f, l, _u, _c in METRICS],
+    vega_vis("garda-vega-timeline", "GARDA · Timeline insiden", timeline_spec),
     vega_vis("garda-vega-counts", "GARDA · Jumlah event", counts_spec),
-    vega_vis("garda-vega-telemetry", "GARDA · Telemetri real-time", telemetry_spec),
     saved_search(
         "garda-search-incidents", "GARDA · Catatan insiden",
-        "rule.groups:garda_iot and not rule.id:100151 and not data.event_name:STATE_TRANSITION",
+        "rule.groups:garda_iot and not rule.id:100151 and not data.event_name:(STATE_TRANSITION or ANOMALY_DETECTED or ANOMALY_CLEARED)",
         ["rule.id", "data.event_name", "data.case_id", "data.src_ip", "data.rtt_ms",
          "data.ignore_action", "data.reason", "rule.description"],
     ),
@@ -271,18 +343,24 @@ objects = [
 ]
 
 panels = [
-    ("garda-vega-status", "visualization", 0, 0, 16, 13),
-    ("garda-vega-counts", "visualization", 16, 0, 16, 13),
-    ("garda-markdown", "visualization", 32, 0, 16, 13),
-    ("garda-vega-telemetry", "visualization", 0, 13, 48, 22),
-    ("garda-search-incidents", "search", 0, 35, 48, 18),
-    ("garda-search-telemetry", "search", 0, 53, 48, 15),
+    ("garda-vega-status", "visualization", 0, 0, 48, 6),
+    ("garda-vega-interval", "visualization", 0, 6, 12, 11),
+    ("garda-vega-rtt", "visualization", 12, 6, 12, 11),
+    ("garda-vega-jitter", "visualization", 24, 6, 12, 11),
+    ("garda-vega-packet", "visualization", 36, 6, 12, 11),
+    ("garda-vega-timeline", "visualization", 0, 17, 30, 13),
+    ("garda-vega-counts", "visualization", 30, 17, 18, 13),
+    ("garda-search-incidents", "search", 0, 30, 48, 16),
+    ("garda-search-telemetry", "search", 0, 46, 48, 14),
+    ("garda-markdown", "visualization", 0, 60, 48, 4),
 ]
 panels_json, refs = [], []
 for i, (oid, otype, x, y, w, h) in enumerate(panels, start=1):
     ref = f"panel_{i}"
     panels_json.append({"version": "2.19.0", "gridData": {"x": x, "y": y, "w": w, "h": h, "i": str(i)},
-                        "panelIndex": str(i), "embeddableConfig": {}, "panelRefName": ref})
+                        "panelIndex": str(i), "panelRefName": ref,
+                        # Panel Vega punya judul sendiri di dalam grafik.
+                        "embeddableConfig": {"hidePanelTitles": True} if oid.startswith("garda-vega-") else {}})
     refs.append({"name": ref, "type": otype, "id": oid})
 
 objects.append({
@@ -310,7 +388,12 @@ with open(out, "w", encoding="utf-8") as f:
         f.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
 # Simpan spesifikasi Vega terpisah agar mudah diuji/diedit.
-for name, spec in (("telemetry", telemetry_spec), ("counts", counts_spec), ("status", status_spec)):
+specs = {"status": status_spec, "timeline": timeline_spec, "counts": counts_spec,
+         **{f"metric_{f}": sp for f, sp in metric_specs.items()}}
+for old in ("vega_telemetry.json",):
+    if os.path.exists(os.path.join(HERE, old)):
+        os.remove(os.path.join(HERE, old))
+for name, spec in specs.items():
     with open(os.path.join(HERE, f"vega_{name}.json"), "w", encoding="utf-8") as f:
         json.dump(spec, f, indent=2, ensure_ascii=False)
 print(f"[OK] {out} ({len(objects)} objek)")

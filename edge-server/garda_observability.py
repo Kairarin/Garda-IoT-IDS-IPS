@@ -392,6 +392,7 @@ class GardaObservability:
                 }))
                 state['last_auto_block_case_id'] = current_case_id
                 state['last_block_case_id'] = current_case_id
+                state['last_block_src_ip'] = src_ip
                 owning_block_case_id = current_case_id
                 event_case_id = current_case_id
 
@@ -430,8 +431,11 @@ class GardaObservability:
                     else:
                         event_name = 'BLOCK_NO_LONGER_ACTIVE'
                         reason = 'removed_or_expired_early; cause_not_proven'
+                    # The attacker has usually stopped by now, so the live
+                    # attribution says "unknown"; report the IP that was blocked.
+                    blocked_ip = state.get('last_block_src_ip') or src_ip
                     to_emit.append((event_name, owner, {
-                        'src_ip': src_ip, 'target_ip': target_ip,
+                        'src_ip': blocked_ip, 'target_ip': target_ip,
                         'firewall': 'nftables', 'result': 'SUCCESS',
                         'reason': reason,
                         'observed_block_duration_seconds': round(duration, 2),
@@ -439,6 +443,7 @@ class GardaObservability:
                     }))
                 state['last_block_case_id'] = None
                 state['last_block_seen_unix'] = None
+                state['last_block_src_ip'] = None
 
             if block_status is True and old_block is not True:
                 state['last_block_seen_unix'] = ts_unix

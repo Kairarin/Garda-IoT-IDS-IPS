@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# GARDA-IoT · tampilan terminal live dari server yang berjalan sebagai service.
+# Pakai:  garda-monitor        (Ctrl+C untuk keluar; server tetap berjalan)
+exec journalctl -u garda-ids.service -f -n 40 -o cat

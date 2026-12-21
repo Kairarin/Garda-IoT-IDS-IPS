@@ -12,6 +12,8 @@
 
 ---
 
+> **Fase 1 (Des 2026):** perbaikan sistem live (Telegram andal, IPS tidak lepas saat serangan, label dataset otomatis, dashboard Wazuh near real-time, installer dengan backup + rollback). Lihat [docs/FASE1.md](docs/FASE1.md).
+
 ## Daftar Isi
 
 1. [Pengenalan Sistem](#1-pengenalan-sistem)

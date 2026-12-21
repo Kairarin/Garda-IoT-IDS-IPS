@@ -1,17 +1,44 @@
+<!--
+  GARDA-IoT decoder untuk /var/log/ids_alerts.log (format teks lama).
+
+  Perbaikan Fase 1 (temuan L13): dua child decoder dengan NAMA BERBEDA
+  membuat Wazuh berhenti di child pertama yang cocok, sehingga baris lama
+  (tanpa case_id) kehilangan srcip/device. Wazuh menjalankan SEMUA child
+  decoder yang bernama sama ("sibling decoders"), jadi sekarang setiap
+  field diambil oleh decoder kecilnya sendiri dan case_id bersifat opsional.
+
+  Event JSON (/var/log/garda-iot/*.jsonl) didekode oleh decoder json bawaan.
+-->
 <decoder name="ids_stateful_parent">
-    <prematch>CONFIRMED_DOS_ATTACK|UNDER_MONITORING|AUTO_BLOCK|MANUAL_BLOCK|RECOVERY_MONITORING</prematch>
+    <prematch>CONFIRMED_DOS_ATTACK|DOS_ATTACK_IN_PROGRESS|UNDER_MONITORING|AUTO_BLOCK|MANUAL_BLOCK|RECOVERY_MONITORING</prematch>
 </decoder>
 
-<!-- New log format includes case_id after the legacy fields. -->
-<decoder name="ids_stateful_case_fields">
+<decoder name="ids_stateful_fields">
     <parent>ids_stateful_parent</parent>
-    <regex>src_ip=(\S+) rtt_ms=(\S+) cpu_load=(\S+) device=(\S+) case_id=(\S+)</regex>
-    <order>srcip,rtt_ms,cpu_load,device,case_id</order>
+    <regex>src_ip=(\S+)</regex>
+    <order>srcip</order>
 </decoder>
 
-<!-- Backward compatibility for existing legacy ids_alerts.log lines. -->
-<decoder name="ids_stateful_legacy_fields">
+<decoder name="ids_stateful_fields">
     <parent>ids_stateful_parent</parent>
-    <regex>src_ip=(\S+) rtt_ms=(\S+) cpu_load=(\S+) device=(\S+)</regex>
-    <order>srcip,rtt_ms,cpu_load,device</order>
+    <regex>rtt_ms=(\S+)</regex>
+    <order>rtt_ms</order>
+</decoder>
+
+<decoder name="ids_stateful_fields">
+    <parent>ids_stateful_parent</parent>
+    <regex>cpu_load=(\S+)</regex>
+    <order>cpu_load</order>
+</decoder>
+
+<decoder name="ids_stateful_fields">
+    <parent>ids_stateful_parent</parent>
+    <regex>device=(\S+)</regex>
+    <order>device</order>
+</decoder>
+
+<decoder name="ids_stateful_fields">
+    <parent>ids_stateful_parent</parent>
+    <regex>case_id=(\S+)</regex>
+    <order>case_id</order>
 </decoder>

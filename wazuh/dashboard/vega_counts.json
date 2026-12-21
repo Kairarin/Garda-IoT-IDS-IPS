@@ -1,0 +1,159 @@
+{
+  "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+  "title": {
+    "text": "Jumlah event (rentang waktu dashboard)",
+    "anchor": "start"
+  },
+  "data": {
+    "url": {
+      "index": "wazuh-alerts-*",
+      "body": {
+        "size": 0,
+        "query": {
+          "bool": {
+            "must": [
+              {
+                "term": {
+                  "rule.groups": "garda_iot"
+                }
+              },
+              {
+                "terms": {
+                  "data.event_name": [
+                    "DOS_CONFIRMED",
+                    "AUTO_BLOCK",
+                    "BLOCK_EXTENDED",
+                    "BLOCK_EXPIRED",
+                    "IGNORE_APPLIED",
+                    "EXPIRED_NO_ACTION",
+                    "TELEGRAM_ALERT_SENT",
+                    "TELEGRAM_ALERT_FAILED",
+                    "AUTO_BLOCK_FAILED",
+                    "RECOVERY_COMPLETE"
+                  ]
+                }
+              },
+              {
+                "range": {
+                  "timestamp": {
+                    "%timefilter%": true
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "aggs": {
+          "ev": {
+            "terms": {
+              "field": "data.event_name",
+              "size": 20
+            }
+          }
+        }
+      }
+    },
+    "format": {
+      "property": "aggregations.ev.buckets"
+    }
+  },
+  "width": 380,
+  "height": {
+    "step": 22
+  },
+  "layer": [
+    {
+      "mark": {
+        "type": "bar",
+        "cornerRadiusEnd": 3
+      },
+      "encoding": {
+        "y": {
+          "field": "key",
+          "type": "nominal",
+          "sort": [
+            "DOS_CONFIRMED",
+            "AUTO_BLOCK",
+            "BLOCK_EXTENDED",
+            "BLOCK_EXPIRED",
+            "IGNORE_APPLIED",
+            "EXPIRED_NO_ACTION",
+            "TELEGRAM_ALERT_SENT",
+            "TELEGRAM_ALERT_FAILED",
+            "AUTO_BLOCK_FAILED",
+            "RECOVERY_COMPLETE"
+          ],
+          "title": null
+        },
+        "x": {
+          "field": "doc_count",
+          "type": "quantitative",
+          "title": null
+        },
+        "color": {
+          "field": "key",
+          "type": "nominal",
+          "legend": null,
+          "scale": {
+            "domain": [
+              "DOS_CONFIRMED",
+              "AUTO_BLOCK",
+              "BLOCK_EXTENDED",
+              "BLOCK_EXPIRED",
+              "IGNORE_APPLIED",
+              "EXPIRED_NO_ACTION",
+              "TELEGRAM_ALERT_SENT",
+              "TELEGRAM_ALERT_FAILED",
+              "AUTO_BLOCK_FAILED",
+              "RECOVERY_COMPLETE"
+            ],
+            "range": [
+              "#e5484d",
+              "#b3262b",
+              "#f08c3a",
+              "#8a8f98",
+              "#e0b341",
+              "#c9a23a",
+              "#3fb68b",
+              "#d6336c",
+              "#7a1f1f",
+              "#4c9ee8"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "mark": {
+        "type": "text",
+        "align": "left",
+        "dx": 4
+      },
+      "encoding": {
+        "y": {
+          "field": "key",
+          "type": "nominal",
+          "sort": [
+            "DOS_CONFIRMED",
+            "AUTO_BLOCK",
+            "BLOCK_EXTENDED",
+            "BLOCK_EXPIRED",
+            "IGNORE_APPLIED",
+            "EXPIRED_NO_ACTION",
+            "TELEGRAM_ALERT_SENT",
+            "TELEGRAM_ALERT_FAILED",
+            "AUTO_BLOCK_FAILED",
+            "RECOVERY_COMPLETE"
+          ]
+        },
+        "x": {
+          "field": "doc_count",
+          "type": "quantitative"
+        },
+        "text": {
+          "field": "doc_count"
+        }
+      }
+    }
+  ]
+}

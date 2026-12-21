@@ -1,0 +1,10 @@
+[Unit]
+Description=Report Wazuh Manager, Indexer and Filebeat health to GARDA-IoT
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/garda-iot/manager-health.env
+ExecStart=/usr/bin/python3 /usr/local/bin/garda_manager_health_report.py
+TimeoutStartSec=20

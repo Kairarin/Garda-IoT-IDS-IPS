@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic GARDA-IoT Manager health report
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=10s
+AccuracySec=2s
+Unit=garda-manager-health.service
+
+[Install]
+WantedBy=timers.target

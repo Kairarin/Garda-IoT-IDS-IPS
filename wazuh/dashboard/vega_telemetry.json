@@ -1,0 +1,207 @@
+{
+  "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+  "title": {
+    "text": "Telemetri ESP32 (real-time)",
+    "anchor": "start"
+  },
+  "data": {
+    "url": {
+      "index": "wazuh-alerts-*",
+      "body": {
+        "size": 4000,
+        "query": {
+          "bool": {
+            "must": [
+              {
+                "term": {
+                  "rule.id": "100151"
+                }
+              },
+              {
+                "range": {
+                  "timestamp": {
+                    "%timefilter%": true
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "sort": [
+          {
+            "timestamp": {
+              "order": "asc"
+            }
+          }
+        ],
+        "_source": [
+          "timestamp",
+          "data.interval_ms",
+          "data.rtt_ms",
+          "data.jitter_ms",
+          "data.packet_rate_pps",
+          "data.final_state",
+          "data.src_ip"
+        ]
+      }
+    },
+    "format": {
+      "property": "hits.hits"
+    }
+  },
+  "transform": [
+    {
+      "calculate": "toDate(datum._source.timestamp)",
+      "as": "t"
+    },
+    {
+      "calculate": "datum._source.data.final_state || 'UNKNOWN'",
+      "as": "state"
+    },
+    {
+      "calculate": "toNumber(datum._source.data.interval_ms)",
+      "as": "Interval (ms)"
+    },
+    {
+      "calculate": "toNumber(datum._source.data.rtt_ms)",
+      "as": "RTT (ms)"
+    },
+    {
+      "calculate": "toNumber(datum._source.data.jitter_ms)",
+      "as": "Jitter (ms)"
+    },
+    {
+      "calculate": "toNumber(datum._source.data.packet_rate_pps)",
+      "as": "Packet rate (pps)"
+    },
+    {
+      "fold": [
+        "Interval (ms)",
+        "RTT (ms)",
+        "Jitter (ms)",
+        "Packet rate (pps)"
+      ],
+      "as": [
+        "metric",
+        "value"
+      ]
+    },
+    {
+      "filter": "isValid(datum.value)"
+    }
+  ],
+  "facet": {
+    "row": {
+      "field": "metric",
+      "type": "nominal",
+      "title": null,
+      "sort": [
+        "Interval (ms)",
+        "RTT (ms)",
+        "Jitter (ms)",
+        "Packet rate (pps)"
+      ],
+      "header": {
+        "labelAngle": 0,
+        "labelAlign": "left",
+        "labelFontWeight": "bold"
+      }
+    }
+  },
+  "spec": {
+    "width": 900,
+    "height": 90,
+    "layer": [
+      {
+        "mark": {
+          "type": "line",
+          "strokeWidth": 1.5,
+          "color": "#62a8e8"
+        },
+        "encoding": {
+          "x": {
+            "field": "t",
+            "type": "temporal",
+            "title": null,
+            "axis": {
+              "format": "%H:%M:%S"
+            }
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative",
+            "title": null
+          }
+        }
+      },
+      {
+        "mark": {
+          "type": "point",
+          "filled": true,
+          "size": 22
+        },
+        "encoding": {
+          "x": {
+            "field": "t",
+            "type": "temporal"
+          },
+          "y": {
+            "field": "value",
+            "type": "quantitative"
+          },
+          "color": {
+            "field": "state",
+            "type": "nominal",
+            "title": "State IDS",
+            "scale": {
+              "domain": [
+                "NORMAL",
+                "SUSPICIOUS",
+                "UNDER MONITORING",
+                "CONFIRMED DOS ATTACK",
+                "DOS ATTACK IN PROGRESS",
+                "RECOVERY MONITORING",
+                "ML NOT READY"
+              ],
+              "range": [
+                "#3fb68b",
+                "#e0b341",
+                "#f08c3a",
+                "#e5484d",
+                "#b3262b",
+                "#4c9ee8",
+                "#8a8f98"
+              ]
+            }
+          },
+          "tooltip": [
+            {
+              "field": "t",
+              "type": "temporal",
+              "format": "%H:%M:%S",
+              "title": "Waktu"
+            },
+            {
+              "field": "metric"
+            },
+            {
+              "field": "value"
+            },
+            {
+              "field": "state"
+            },
+            {
+              "field": "_source.data.src_ip",
+              "title": "Source IP"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "resolve": {
+    "scale": {
+      "y": "independent"
+    }
+  }
+}

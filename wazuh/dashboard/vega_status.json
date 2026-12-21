@@ -1,0 +1,107 @@
+{
+  "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+  "title": {
+    "text": "Status terakhir dari Raspberry Pi",
+    "anchor": "start"
+  },
+  "data": {
+    "url": {
+      "index": "wazuh-alerts-*",
+      "body": {
+        "size": 1,
+        "query": {
+          "bool": {
+            "must": [
+              {
+                "term": {
+                  "rule.id": "100151"
+                }
+              },
+              {
+                "range": {
+                  "timestamp": {
+                    "%timefilter%": true
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "sort": [
+          {
+            "timestamp": {
+              "order": "desc"
+            }
+          }
+        ],
+        "_source": [
+          "timestamp",
+          "data"
+        ]
+      }
+    },
+    "format": {
+      "property": "hits.hits"
+    }
+  },
+  "transform": [
+    {
+      "calculate": "datum._source.data",
+      "as": "d"
+    },
+    {
+      "calculate": "['Waktu sampel   : ' + timeFormat(toDate(datum._source.timestamp), '%d %b %H:%M:%S'),'State IDS      : ' + datum.d.final_state,'Counter IDS    : ' + datum.d.attack_counter + '/' + datum.d.attack_threshold + '   IPS: ' + datum.d.ips_counter + '/' + datum.d.ips_threshold,'Aksi IPS       : ' + (datum.d.ips_action || '-') + (datum.d.block_active == 'true' ? '  (blokir aktif)' : ''),'Source IP      : ' + datum.d.src_ip + '  (atribusi: ' + (datum.d.attribution || '-') + ')','Lalu lintas    : ' + (datum.d.flow_pps || '-') + ' pps, dibuang ' + (datum.d.dropped_pps || '-') + ' pps','RTT / interval : ' + datum.d.rtt_ms + ' ms / ' + datum.d.interval_ms + ' ms','Label dataset  : ' + (datum.d.label || '-') + ' ' + (datum.d.run_id || '')]",
+      "as": "lines"
+    },
+    {
+      "flatten": [
+        "lines"
+      ]
+    },
+    {
+      "window": [
+        {
+          "op": "row_number",
+          "as": "row"
+        }
+      ]
+    }
+  ],
+  "width": 420,
+  "height": 200,
+  "config": {
+    "view": {
+      "stroke": null
+    },
+    "axis": {
+      "grid": false
+    }
+  },
+  "mark": {
+    "type": "text",
+    "align": "left",
+    "baseline": "top",
+    "font": "monospace",
+    "fontSize": 13
+  },
+  "encoding": {
+    "x": {
+      "value": 4
+    },
+    "y": {
+      "field": "row",
+      "type": "ordinal",
+      "axis": null
+    },
+    "text": {
+      "field": "lines"
+    },
+    "color": {
+      "condition": {
+        "test": "indexof(datum.lines, 'ATTACK') >= 0 || indexof(datum.lines, 'BLOCK') >= 0",
+        "value": "#e5484d"
+      },
+      "value": "#c9d1d9"
+    }
+  }
+}

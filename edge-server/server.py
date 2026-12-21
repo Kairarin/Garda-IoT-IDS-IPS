@@ -22,14 +22,19 @@ TIDAK DIUBAH:
 from flask import Flask, request, jsonify, send_from_directory
 import pandas as pd
 import numpy as np
-import os, time, queue, threading, csv, logging, atexit
+import os, time, queue, threading, csv, logging, atexit, json
 import ipaddress
 import secrets
 from datetime import datetime
 from datetime import timezone
 import sys
+import hmac
+import hashlib
+_HERE = os.path.dirname(os.path.abspath(__file__))
+# Modul observability dicari di folder server dulu, lalu di /opt/garda-iot.
 sys.path.insert(0, "/opt/garda-iot")
-from garda_observability import GardaObservability, read_events, read_telemetry, cases_snapshot, firewall_snapshot, health_snapshot, operator_audit_snapshot, summary_snapshot, save_manager_health_report
+sys.path.insert(0, _HERE)
+from garda_observability import emit_event,  GardaObservability, read_events, read_telemetry, cases_snapshot, firewall_snapshot, health_snapshot, operator_audit_snapshot, summary_snapshot, save_manager_health_report
 GARDA = GardaObservability()
 from collections import deque
 import joblib
@@ -71,20 +76,73 @@ logging.getLogger("waitress").setLevel(logging.ERROR)
 app = Flask(__name__)
 
 # ─── CONFIG ──────────────────────────────────────────────
-CSV_FILE      = "dataset_realtime_log.csv"
-PORT          = 5000
+# Semua nilai bisa diubah lewat /etc/garda-iot/garda.env (KEY=VALUE) atau
+# environment variable. Default di bawah sama dengan testbed yang berjalan,
+# jadi server tetap jalan walaupun file konfigurasi belum ada.
+GARDA_ENV_FILE = os.environ.get("GARDA_ENV_FILE", "/etc/garda-iot/garda.env")
 
-# Registrasi sumber untuk pengujian lab satu klien.
-IDS_TEST_TOKEN_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    ".ids_test_token"
+
+def _load_env_file(path):
+    values = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                values[key.strip()] = value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return values
+
+
+_GARDA_CFG = _load_env_file(GARDA_ENV_FILE)
+
+
+def cfg(key, default):
+    value = os.environ.get(key, _GARDA_CFG.get(key))
+    if value is None or str(value).strip() == "":
+        return default
+    value = str(value).strip()
+    if isinstance(default, bool):
+        return value.lower() in ("1", "true", "yes", "on")
+    if isinstance(default, int):
+        return int(value)
+    if isinstance(default, float):
+        return float(value)
+    return value
+
+
+CSV_FILE      = cfg("GARDA_CSV_FILE", "dataset_realtime_log.csv")
+PORT          = cfg("GARDA_PORT", 5000)
+
+ESP32_IP      = cfg("GARDA_ESP32_IP", "192.168.1.76")
+PI_IP         = cfg("GARDA_PI_IP", "192.168.1.19")
+WAZUH_IP      = cfg("GARDA_WAZUH_IP", "192.168.1.78")
+
+# Token klien uji (dipakai skrip serangan untuk registrasi dan label).
+IDS_TEST_TOKEN_PATH = cfg(
+    "GARDA_IDS_TOKEN_PATH",
+    cfg("GARDA_TEST_TOKEN_FILE", os.path.join(_HERE, ".ids_test_token")),
 )
-IDS_TEST_TTL_SECONDS = 180.0
-IDS_TEST_PROTECTED_IPS = frozenset({
-    "192.168.1.76",  # ESP32
-    "192.168.1.19",  # Raspberry Pi IDS
-    "192.168.1.78",   # Wazuh Server
-})
+# Token operator (dipakai Telegram controller untuk IGNORE). Terpisah dari
+# token uji supaya skrip serangan tidak bisa mematikan IPS.
+OPERATOR_TOKEN_PATH = cfg(
+    "GARDA_OPERATOR_TOKEN_FILE", "/etc/garda-iot/operator.token"
+)
+IDS_TEST_TTL_SECONDS = cfg("GARDA_TEST_TTL_SECONDS", 180.0)
+IDS_TEST_ALLOWED_SOURCES = frozenset(
+    x.strip() for x in cfg("GARDA_TEST_ALLOWED_SOURCES", "10.200.0.2").split(",") if x.strip()
+)
+IDS_TEST_PROTECTED_IPS = frozenset({ESP32_IP, PI_IP, WAZUH_IP})
+
+# Sumber /data yang diterima. Kosong = semua (perilaku lama).
+DATA_ALLOWED_IPS = frozenset(
+    x.strip() for x in cfg("GARDA_DATA_ALLOWED_IPS", "").split(",") if x.strip()
+)
+# Kunci HMAC telemetri ESP32. Kosong = tidak diperiksa (firmware lama).
+TELEMETRY_HMAC_KEY = cfg("GARDA_TELEMETRY_KEY", "")
 ids_test_state_lock = threading.Lock()
 ids_test_source_ip = None
 ids_test_registered_at = 0.0
@@ -92,6 +150,8 @@ QUEUE_MAXSIZE = 1000
 _ROLLING_N    = 200
 
 current_label = os.environ.get("LABEL_MODE", "normal")
+current_run_id = None      # diisi oleh /setlabel (dos_attack.py) untuk ground truth
+current_scenario = None
 
 CSV_COLUMNS = [
     # ── Kolom lama (urutan tidak berubah) ─────────────
@@ -150,13 +210,21 @@ if PSUTIL_READY:
     psutil.cpu_percent(interval=0.1)
 
 # ─── LOAD MODEL ──────────────────────────────────────────
+# Model dicari di GARDA_MODEL_DIR, lalu folder kerja (cara lama), lalu ./models.
+MODEL_DIR = cfg("GARDA_MODEL_DIR", "")
+if not MODEL_DIR:
+    MODEL_DIR = next(
+        (d for d in (os.getcwd(), _HERE, os.path.join(_HERE, "models"))
+         if os.path.exists(os.path.join(d, "model_rf.pkl"))),
+        os.getcwd(),
+    )
 print(f"\n{CY}{'='*60}{R}")
 print(f"{BO}  MEMUAT MODEL MACHINE LEARNING...{R}")
 print(f"{CY}{'='*60}{R}")
 try:
-    model_rf  = joblib.load("model_rf.pkl")
-    model_xgb = joblib.load("model_xgb.pkl")
-    encoder   = joblib.load("label_encoder.pkl")
+    model_rf  = joblib.load(os.path.join(MODEL_DIR, "model_rf.pkl"))
+    model_xgb = joblib.load(os.path.join(MODEL_DIR, "model_xgb.pkl"))
+    encoder   = joblib.load(os.path.join(MODEL_DIR, "label_encoder.pkl"))
     ML_READY  = True
     print(f"  {GR}✅ Random Forest : Siap!{R}")
     print(f"  {GR}✅ XGBoost       : Siap!{R}")
@@ -248,22 +316,36 @@ IDS_ATTACK_COUNTER   = 0
 IDS_RECOVERY_COUNTER = 0
 IDS_CONFIRM_SHOWN    = False
 
-ATTACK_CONFIRM_THRESHOLD  = 10
-RECOVERY_NORMAL_THRESHOLD = 5
+ATTACK_CONFIRM_THRESHOLD  = cfg("GARDA_CONFIRM_K", 10)
+RECOVERY_NORMAL_THRESHOLD = cfg("GARDA_RECOVERY_R", 5)
+
+# "consecutive" = K sampel DOS berturut-turut (perilaku asli, default).
+# "kofn"        = K dari N sampel terakhir (tahan terhadap serangan putus-sambung).
+IDS_CONFIRM_MODE = cfg("GARDA_CONFIRM_MODE", "consecutive").lower()
+IDS_WINDOW_N     = cfg("GARDA_CONFIRM_N", 12)
+_ids_window      = deque(maxlen=max(1, IDS_WINDOW_N))
 
 ids_lock = threading.Lock()
 
 # ─── IPS FIREWALL CONFIGURATION ──────────────────────────
-IPS_ENABLED = True
+IPS_ENABLED = cfg("GARDA_IPS_ENABLED", True)
 
-IPS_NFT_TABLE = "ids_ips_auto"
-IPS_NFT_SET = "blocked_attackers"
+IPS_NFT_TABLE = cfg("GARDA_NFT_TABLE", "ids_ips_auto")
+IPS_NFT_SET = cfg("GARDA_NFT_SET", "blocked_attackers")
+# Set "cooldown_guard" sekarang berfungsi sebagai memori "pelaku berulang":
+# IP yang pernah diblokir dan menyerang lagi langsung diblokir ulang.
+IPS_RECENT_SET = "cooldown_guard"
 
-IPS_ATTACKER_IP = "10.200.0.2"
-IPS_PROTECTED_IP = "192.168.1.76"
+IPS_ATTACKER_IP = cfg("GARDA_ATTACKER_IP", "10.200.0.2")
+IPS_PROTECTED_IP = ESP32_IP
 
-IPS_BLOCK_SECONDS = 60
-IPS_COOLDOWN_SECONDS = 300
+IPS_BLOCK_SECONDS = cfg("GARDA_BLOCK_SECONDS", 60)
+IPS_COOLDOWN_SECONDS = cfg("GARDA_REPEAT_MEMORY_SECONDS", 300)
+# Selama serangan masih terdeteksi, blokir diperpanjang setiap N detik.
+IPS_REFRESH_SECONDS = cfg("GARDA_BLOCK_REFRESH_SECONDS", 10)
+# Pelaku berulang diblokir setelah sampel serangan ke-N (bukan 20).
+IPS_REPEAT_THRESHOLD = cfg("GARDA_REPEAT_THRESHOLD", 1)
+ips_last_refresh = 0.0
 
 ips_lock = threading.Lock()
 ips_block_active = False
@@ -271,7 +353,7 @@ ips_cooldown_until = 0.0
 ips_last_action = "IDLE"
 
 # Counter IPS terpisah dari counter IDS.
-IPS_ATTACK_THRESHOLD = 20
+IPS_ATTACK_THRESHOLD = cfg("GARDA_IPS_THRESHOLD", 20)
 IPS_ATTACK_COUNTER = 0
 IPS_BLOCK_TRIGGERED = False
 IPS_IGNORE_ACTIVE = False
@@ -322,9 +404,44 @@ def ips_get_block_status():
     return ips_get_set_status(IPS_NFT_SET)
 
 
-def ips_activate_block(src_ip):
-    """Blokir penyerang selama 60 detik dan terapkan cooldown 300 detik."""
-    global ips_last_action
+def _nft_batch(commands):
+    """Jalankan beberapa perintah nft sebagai satu transaksi atomik."""
+    result = subprocess.run(
+        ["/usr/bin/sudo", "-n", "/usr/sbin/nft", "-f", "-"],
+        input="\n".join(commands) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    return result
+
+
+def _block_commands(src_ip):
+    """
+    Pasang (atau perpanjang) blokir secara atomik.
+    'add' dulu supaya elemen pasti ada, lalu 'delete' + 'add' untuk mengatur
+    ulang timeout. Karena satu transaksi, tidak ada jeda tanpa blokir.
+    """
+    t = f"inet {IPS_NFT_TABLE}"
+    memory = IPS_BLOCK_SECONDS + IPS_COOLDOWN_SECONDS
+    return [
+        f"add element {t} {IPS_NFT_SET} {{ {src_ip} timeout {IPS_BLOCK_SECONDS}s }}",
+        f"delete element {t} {IPS_NFT_SET} {{ {src_ip} }}",
+        f"add element {t} {IPS_NFT_SET} {{ {src_ip} timeout {IPS_BLOCK_SECONDS}s }}",
+        f"add element {t} {IPS_RECENT_SET} {{ {src_ip} timeout {memory}s }}",
+        f"delete element {t} {IPS_RECENT_SET} {{ {src_ip} }}",
+        f"add element {t} {IPS_RECENT_SET} {{ {src_ip} timeout {memory}s }}",
+    ]
+
+
+def ips_activate_block(src_ip, refresh=False):
+    """
+    Blokir penyerang selama IPS_BLOCK_SECONDS. Dipanggil ulang setiap
+    IPS_REFRESH_SECONDS selama serangan masih berjalan, sehingga blokir
+    tidak lepas di tengah serangan (perbaikan celah F5).
+    """
+    global ips_last_action, ips_last_refresh
 
     if not IPS_ENABLED or src_ip != IPS_ATTACKER_IP:
         return False
@@ -337,117 +454,66 @@ def ips_activate_block(src_ip):
                 ips_last_action = "IGNORED"
                 return False
 
-        block_status = ips_get_block_status()
-
-        if block_status is None:
-            ips_last_action = "ERROR_CHECK_BLOCK"
-            return False
-
-        if block_status:
-            ips_last_action = "ALREADY_BLOCKED"
-            return False
-
-        cooldown_status = ips_get_set_status("cooldown_guard")
-
-        if cooldown_status is None:
-            ips_last_action = "ERROR_CHECK_COOLDOWN"
-            return False
-
-        if cooldown_status:
-            ips_last_action = "COOLDOWN_ACTIVE"
-            logging.info(
-                "[IPS] Blokir tidak diulang. Cooldown masih aktif untuk %s",
-                src_ip
-            )
-            return False
-
-        nft_batch = (
-            f"add element inet {IPS_NFT_TABLE} {IPS_NFT_SET} "
-            f"{{ {src_ip} timeout {IPS_BLOCK_SECONDS}s }}\n"
-            f"add element inet {IPS_NFT_TABLE} cooldown_guard "
-            f"{{ {src_ip} timeout "
-            f"{IPS_BLOCK_SECONDS + IPS_COOLDOWN_SECONDS}s }}\n"
-        )
-
         try:
-            result = subprocess.run(
-                [
-                    "/usr/bin/sudo", "-n", "/usr/sbin/nft",
-                    "-f", "-"
-                ],
-                input=nft_batch,
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False
-            )
-
-            if result.returncode != 0:
-                ips_last_action = "ERROR_BLOCK"
-                logging.error(
-                    "[IPS] Gagal mengaktifkan blokir: %s",
-                    result.stderr.strip()
-                )
-                return False
-
-            ips_last_action = "BLOCKED"
-            logging.warning(
-                "[IPS] IP %s diblokir menuju %s selama %s detik. "
-                "Cooldown %s detik dimulai setelah blokir berakhir.",
-                src_ip,
-                IPS_PROTECTED_IP,
-                IPS_BLOCK_SECONDS,
-                IPS_COOLDOWN_SECONDS
-            )
-            return True
-
+            result = _nft_batch(_block_commands(src_ip))
         except Exception:
             ips_last_action = "ERROR_EXCEPTION"
             logging.exception("[IPS] Exception saat mengaktifkan blokir")
             return False
 
+        if result.returncode != 0:
+            ips_last_action = "ERROR_BLOCK"
+            logging.error("[IPS] Gagal mengaktifkan blokir: %s", result.stderr.strip())
+            return False
+
+        ips_last_refresh = time.monotonic()
+        if refresh:
+            ips_last_action = "BLOCK_REFRESHED"
+        else:
+            ips_last_action = "BLOCKED"
+            logging.warning(
+                "[IPS] IP %s diblokir menuju %s selama %s detik "
+                "(diperpanjang selama serangan berlanjut).",
+                src_ip, IPS_PROTECTED_IP, IPS_BLOCK_SECONDS,
+            )
+        return True
+
 
 def ips_process_state(final_st, src_ip):
     """
-    Hitung hanya DOS ATTACK IN PROGRESS.
-    Recovery mempertahankan counter.
-    NORMAL mereset counter dan siklus pemblokiran.
+    - NORMAL mereset counter dan siklus pemblokiran (blokir aktif tetap
+      berjalan sampai timeout-nya habis).
+    - Sampel serangan menambah counter IPS. Blokir dipasang saat counter
+      mencapai IPS_ATTACK_THRESHOLD, atau IPS_REPEAT_THRESHOLD untuk IP yang
+      baru saja diblokir (serangan putus-sambung).
+    - Selama serangan berlanjut, blokir diperpanjang.
     """
     global IPS_ATTACK_COUNTER, IPS_BLOCK_TRIGGERED
     global IPS_IGNORE_ACTIVE, IPS_IGNORE_CASE_ID, ips_last_action
 
     should_block = False
+    should_refresh = False
 
     with ips_counter_lock:
         if final_st == "NORMAL":
-            if IPS_ATTACK_COUNTER != 0 or IPS_BLOCK_TRIGGERED:
+            if IPS_ATTACK_COUNTER != 0 or IPS_BLOCK_TRIGGERED or IPS_IGNORE_ACTIVE:
                 logging.info(
                     "[IPS] Siklus selesai. Counter direset dari %s ke 0.",
                     IPS_ATTACK_COUNTER
                 )
-
             IPS_ATTACK_COUNTER = 0
             IPS_BLOCK_TRIGGERED = False
             IPS_IGNORE_ACTIVE = False
             IPS_IGNORE_CASE_ID = None
-
             if ips_last_action.startswith("IGNORED"):
                 ips_last_action = "IDLE"
-
-            logging.info("[IPS] IGNORE direset. Siklus baru diizinkan.")
             return
 
-        if final_st != "DOS ATTACK IN PROGRESS":
+        if final_st not in ("DOS ATTACK IN PROGRESS", "CONFIRMED DOS ATTACK"):
             return
 
         if IPS_ATTACK_COUNTER < IPS_ATTACK_THRESHOLD:
             IPS_ATTACK_COUNTER += 1
-
-            logging.info(
-                "[IPS] Attack progress counter: %s/%s",
-                IPS_ATTACK_COUNTER,
-                IPS_ATTACK_THRESHOLD
-            )
 
         # IDS tetap menghitung dan mendeteksi serangan.
         # Namun IPS tidak melakukan auto-block selama IGNORE aktif.
@@ -455,49 +521,191 @@ def ips_process_state(final_st, src_ip):
             IPS_BLOCK_TRIGGERED = True
             return
 
-        if (
-            IPS_ATTACK_COUNTER >= IPS_ATTACK_THRESHOLD
-            and not IPS_BLOCK_TRIGGERED
-            and IPS_ENABLED
-            and src_ip == IPS_ATTACKER_IP
-        ):
-            # Tandai sebelum menjalankan nftables agar tidak dipanggil
-            # berulang kali oleh request yang datang bersamaan.
-            IPS_BLOCK_TRIGGERED = True
-            should_block = True
+        if not IPS_ENABLED or src_ip != IPS_ATTACKER_IP:
+            return
+
+        if IPS_BLOCK_TRIGGERED:
+            should_refresh = (
+                ips_last_action in ("BLOCKED", "BLOCK_REFRESHED")
+                and time.monotonic() - ips_last_refresh >= IPS_REFRESH_SECONDS
+            )
+        else:
+            threshold = IPS_ATTACK_THRESHOLD
+            if IPS_ATTACK_COUNTER < threshold:
+                # Pelaku berulang: cukup IPS_REPEAT_THRESHOLD sampel.
+                if ips_get_set_status(IPS_RECENT_SET):
+                    threshold = min(threshold, max(1, IPS_REPEAT_THRESHOLD))
+            if IPS_ATTACK_COUNTER >= threshold:
+                IPS_BLOCK_TRIGGERED = True
+                should_block = True
+
+    if should_refresh:
+        ips_activate_block(src_ip, refresh=True)
+        return
 
     if should_block:
         logging.warning(
-            "[IPS] Threshold %s/%s tercapai. Memulai Auto Block untuk %s.",
-            IPS_ATTACK_THRESHOLD,
-            IPS_ATTACK_THRESHOLD,
-            src_ip
+            "[IPS] Threshold tercapai (%s sampel). Memulai Auto Block untuk %s.",
+            IPS_ATTACK_COUNTER, src_ip
         )
-
         block_result = ips_activate_block(src_ip)
-
         with ips_lock:
             action = ips_last_action
-
-        # Keberhasilan, blokir yang sudah aktif, atau cooldown aktif
-        # dianggap sudah ditangani untuk siklus serangan ini.
-        terminal_actions = {
-            "BLOCKED",
-            "ALREADY_BLOCKED",
-            "COOLDOWN_ACTIVE",
-            "IGNORED",
-            "IGNORED_UNBLOCKED"
-        }
-
-        if not block_result and action not in terminal_actions:
+        if not block_result and action not in ("BLOCKED", "IGNORED", "IGNORED_UNBLOCKED"):
             with ips_counter_lock:
                 IPS_BLOCK_TRIGGERED = False
-
             logging.error(
                 "[IPS] Auto Block gagal (%s). "
                 "Percobaan ulang diizinkan pada data serangan berikutnya.",
                 action
             )
+
+
+# ─── IPS WATCHDOG (bukti dari sisi jaringan) ─────────────
+# Membaca counter nftables setiap beberapa detik:
+#  - "garda_observe": paket dari namespace penguji menuju ESP32 (atribusi IP
+#    berdasarkan lalu lintas nyata, bukan hanya registrasi token).
+#  - "garda_drop": paket yang dibuang karena IP sedang diblokir. Kalau masih
+#    naik, penyerang masih menyerang, jadi blokir diperpanjang walaupun
+#    telemetri ESP32 sudah kembali normal (perbaikan celah blokir lepas).
+IPS_WATCHDOG_SECONDS = cfg("GARDA_WATCHDOG_SECONDS", 2.0)
+IPS_MAX_BLOCK_SECONDS = cfg("GARDA_MAX_BLOCK_SECONDS", 3600)
+FLOW_MIN_PPS = cfg("GARDA_FLOW_MIN_PPS", 5.0)
+FLOW_FRESH_SECONDS = cfg("GARDA_FLOW_FRESH_SECONDS", 10.0)
+
+_flow_lock = threading.Lock()
+_flow = {
+    "observe_pps": 0.0,      # paket/detik penguji -> ESP32 (termasuk yang dibuang)
+    "drop_pps": 0.0,         # paket/detik yang dibuang IPS
+    "last_active_at": 0.0,   # monotonic terakhir lalu lintas >= FLOW_MIN_PPS
+    "available": False,      # counter terbaca?
+}
+
+
+def _nft_rule_counters():
+    """Kembalikan {comment: packets} dari chain forward IPS, atau None."""
+    try:
+        result = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/sbin/nft", "-j", "list", "chain",
+             "inet", IPS_NFT_TABLE, "forward"],
+            capture_output=True, text=True, timeout=3, check=False,
+        )
+        if result.returncode != 0:
+            return None
+        data = json.loads(result.stdout)
+    except Exception:
+        return None
+    counters = {}
+    for item in data.get("nftables", []):
+        rule = item.get("rule")
+        if not rule:
+            continue
+        packets = None
+        verdict_drop = False
+        for expr in rule.get("expr", []):
+            if "counter" in expr and isinstance(expr["counter"], dict):
+                packets = int(expr["counter"].get("packets", 0))
+            if "drop" in expr:
+                verdict_drop = True
+        if packets is None:
+            continue
+        name = rule.get("comment") or ("garda_drop" if verdict_drop else "garda_observe")
+        counters[name] = counters.get(name, 0) + packets
+    return counters
+
+
+def flow_attribution():
+    """IP penguji jika lalu lintasnya ke ESP32 terlihat baru-baru ini."""
+    with _flow_lock:
+        fresh = (
+            _flow["available"]
+            and _flow["last_active_at"] > 0
+            and time.monotonic() - _flow["last_active_at"] <= FLOW_FRESH_SECONDS
+        )
+        return (IPS_ATTACKER_IP if fresh else None), dict(_flow)
+
+
+def ips_watchdog_loop():
+    global ips_last_action
+    prev = None
+    prev_t = None
+    block_started = None
+    last_extend_event = 0.0
+    while True:
+        time.sleep(max(0.5, IPS_WATCHDOG_SECONDS))
+        counters = _nft_rule_counters()
+        now = time.monotonic()
+        if counters is None:
+            with _flow_lock:
+                _flow["available"] = False
+            prev = None
+            continue
+
+        observe = counters.get("garda_observe", 0)
+        drop = counters.get("garda_drop", 0)
+        if prev is None or prev_t is None:
+            prev, prev_t = (observe, drop), now
+            continue
+        dt = max(0.001, now - prev_t)
+        # Counter bisa reset kalau table dimuat ulang.
+        d_obs = observe - prev[0] if observe >= prev[0] else observe
+        d_drop = drop - prev[1] if drop >= prev[1] else drop
+        prev, prev_t = (observe, drop), now
+
+        obs_pps = d_obs / dt
+        drop_pps = d_drop / dt
+        with _flow_lock:
+            _flow["available"] = True
+            _flow["observe_pps"] = round(obs_pps, 2)
+            _flow["drop_pps"] = round(drop_pps, 2)
+            if obs_pps >= FLOW_MIN_PPS:
+                _flow["last_active_at"] = now
+
+        if not IPS_ENABLED:
+            continue
+        with ips_counter_lock:
+            ignore_active = IPS_IGNORE_ACTIVE
+        with ips_lock:
+            action = ips_last_action
+
+        if action not in ("BLOCKED", "BLOCK_REFRESHED"):
+            block_started = None
+            continue
+        if block_started is None:
+            block_started = now
+
+        if ips_get_block_status() is False:
+            # Timeout nftables habis: perbarui status supaya dashboard akurat.
+            with ips_lock:
+                if ips_last_action in ("BLOCKED", "BLOCK_REFRESHED"):
+                    ips_last_action = "BLOCK_EXPIRED"
+            block_started = None
+            continue
+
+        if ignore_active or drop_pps < FLOW_MIN_PPS:
+            continue
+        if now - block_started >= IPS_MAX_BLOCK_SECONDS:
+            continue
+        if now - ips_last_refresh < IPS_REFRESH_SECONDS:
+            continue
+        if ips_activate_block(IPS_ATTACKER_IP, refresh=True):
+            if now - last_extend_event >= 30:
+                last_extend_event = now
+                try:
+                    emit_event(
+                        "BLOCK_EXTENDED", GARDA.block_case_id(),
+                        src_ip=IPS_ATTACKER_IP, target_ip=IPS_PROTECTED_IP,
+                        reason="attacker_still_sending_while_blocked",
+                        dropped_pps=round(drop_pps, 2),
+                        block_age_seconds=round(now - block_started, 1),
+                        new_timeout_seconds=IPS_BLOCK_SECONDS,
+                    )
+                except Exception:
+                    logging.exception("[IPS] Gagal mencatat BLOCK_EXTENDED")
+
+
+if IPS_ENABLED:
+    threading.Thread(target=ips_watchdog_loop, name="ips-watchdog", daemon=True).start()
 
 
 # ─── HELPER ML ───────────────────────────────────────────
@@ -527,7 +735,66 @@ def get_temporary_status(rf_label, xgb_label):
         return "SUSPICIOUS"
 
 # ─── IDS STATE MACHINE ───────────────────────────────────
+_kofn_prev_state = "NORMAL"
+
+
+def _kofn_step(temp_status):
+    """
+    Mode K-dari-N untuk fase NORMAL dan UNDER_MONITORING.
+    Serangan dikonfirmasi bila minimal K dari N sampel terakhir berstatus
+    DOS INDICATED, sehingga satu sampel normal di tengah serangan
+    putus-sambung tidak mereset hitungan. Fase setelah konfirmasi memakai
+    logika asli. Mengembalikan None bila state di luar dua fase ini.
+    """
+    global IDS_STATE, IDS_ATTACK_COUNTER, IDS_CONFIRM_SHOWN, _kofn_prev_state
+
+    with ids_lock:
+        # Siklus baru: buang sisa sampel dari serangan sebelumnya.
+        if IDS_STATE == "NORMAL" and _kofn_prev_state != "NORMAL":
+            _ids_window.clear()
+        _kofn_prev_state = IDS_STATE
+        _ids_window.append(1 if temp_status == "DOS INDICATED" else 0)
+        hits = sum(_ids_window)
+
+        if IDS_STATE == "NORMAL":
+            if temp_status == "DOS INDICATED":
+                IDS_STATE = "UNDER_MONITORING"
+                IDS_ATTACK_COUNTER = hits
+                _kofn_prev_state = IDS_STATE
+                return "UNDER MONITORING"
+            IDS_ATTACK_COUNTER = 0
+            return "NORMAL" if temp_status == "NORMAL" else "SUSPICIOUS"
+
+        if IDS_STATE == "UNDER_MONITORING":
+            IDS_ATTACK_COUNTER = hits
+            if hits >= ATTACK_CONFIRM_THRESHOLD:
+                if not IDS_CONFIRM_SHOWN:
+                    IDS_STATE = "CONFIRM_DOS_ATTACK"
+                    IDS_CONFIRM_SHOWN = True
+                    _kofn_prev_state = IDS_STATE
+                    return "CONFIRMED DOS ATTACK"
+                IDS_STATE = "DOS_ATTACK"
+                _kofn_prev_state = IDS_STATE
+                return "DOS ATTACK IN PROGRESS"
+            if hits == 0:
+                IDS_STATE = "NORMAL"
+                IDS_CONFIRM_SHOWN = False
+                _kofn_prev_state = IDS_STATE
+                return "NORMAL"
+            return "UNDER MONITORING"
+
+    return None
+
+
 def update_ids_state(temp_status):
+    if IDS_CONFIRM_MODE == "kofn":
+        result = _kofn_step(temp_status)
+        if result is not None:
+            return result
+    return _update_ids_state_consecutive(temp_status)
+
+
+def _update_ids_state_consecutive(temp_status):
     global IDS_STATE, IDS_ATTACK_COUNTER, IDS_RECOVERY_COUNTER, IDS_CONFIRM_SHOWN
 
     with ids_lock:
@@ -687,14 +954,36 @@ def _bar(current, total, width=10, filled="█", empty="░"):
     filled_n = round(width * current / total)
     return f"[{filled * filled_n}{empty * (width - filled_n)}] {current}/{total}"
 
+def _color_action(action):
+    a = str(action)
+    if a.startswith("BLOCK"):
+        return f"{RE}{BO}{a}{R}"
+    if a.startswith("IGNORED"):
+        return f"{YE}{a}{R}"
+    if a.startswith("ERROR"):
+        return f"{RE}{a}{R}"
+    return f"{GR}{a}{R}"
+
+
 def print_ids_box(waktu, interval_ms, rtt_ms, jitter_ms, packet_rate,
                   rf_label, xgb_label, temp_status, final_status_str,
                   attack_ctr, recovery_ctr, device_id="unknown",
                   esp32_heap=0.0, esp32_cpu=0.0, pi_cpu=0.0, pi_mem=0.0,
                   http_success_rate=100.0, communication_loss=0.0,
-                  timeout_rate=0.0, network_health=100.0):
+                  timeout_rate=0.0, network_health=100.0, src_ip_display="-"):
 
     import shutil
+
+    with ips_lock:
+        _ips_action_now = ips_last_action
+    with ips_counter_lock:
+        _ips_ctr_now = IPS_ATTACK_COUNTER
+    _, _flow_now = flow_attribution()
+    _tg = _telegram_heartbeat()
+    if _tg.get("alive"):
+        _tg_text = f"{GR}OK{R} antre {_tg.get('outbox_pending', 0)}"
+    else:
+        _tg_text = f"{RE}CONTROLLER MATI{R}"
 
     with _display_lock:
         _display_counters["total"] += 1
@@ -758,6 +1047,12 @@ def print_ids_box(waktu, interval_ms, rtt_ms, jitter_ms, packet_rate,
         f"{YE}├{R} {'Comm Loss':<15}: {color_net_bad(communication_loss)}",
         f"{YE}├{R} {'Timeout Rate':<15}: {color_net_bad(timeout_rate)}",
         f"{YE}└{R} {'Net Health':<15}: {color_net_health(network_health)}",
+        "",
+        f"{BO}{RE}IPS RESPONSE{R}",
+        f"{YE}├{R} Action          : {_color_action(_ips_action_now)}",
+        f"{YE}├{R} IPS Counter     : {_bar(_ips_ctr_now, IPS_ATTACK_THRESHOLD)}",
+        f"{YE}└{R} Penguji→ESP32   : {WHI}{_flow_now.get('observe_pps', '-')} pps{R}"
+        + (f" {RE}(drop {_flow_now.get('drop_pps')}){R}" if _flow_now.get('drop_pps') else ""),
     ]
 
     normal_rate = (out_normal / out_total * 100.0) if out_total else 0.0
@@ -775,6 +1070,11 @@ def print_ids_box(waktu, interval_ms, rtt_ms, jitter_ms, packet_rate,
         f"{YE}├{R} ESP32 Memory     : {color_res(esp32_heap)}",
         f"{YE}├{R} Pi CPU           : {color_res(pi_cpu)}",
         f"{YE}└{R} Pi Memory        : {color_res(pi_mem)}",
+        "",
+        f"{BO}{MA}ALERT & DATASET{R}",
+        f"{YE}├{R} Telegram         : {_tg_text}",
+        f"{YE}├{R} Label / Run      : {WHI}{current_label.upper()}{R} {current_run_id or ''}",
+        f"{YE}└{R} Source IP        : {WHI}{src_ip_display}{R}",
     ]
 
     header_left  = f"{BO}{CY} STATEFUL IDS MONITOR{R}"
@@ -796,21 +1096,40 @@ def print_ids_box(waktu, interval_ms, rtt_ms, jitter_ms, packet_rate,
 
     bot_border()
 
-# ─── ENDPOINT /health ────────────────────────────────────
+# ─── TOKEN HELPERS ───────────────────────────────────────
+def _read_token(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _token_ok(supplied, path):
+    expected = _read_token(path)
+    return bool(expected) and secrets.compare_digest(supplied or "", expected)
+
+
+def _operator_token_ok(supplied):
+    """
+    IGNORE hanya boleh dengan token operator. Bila file token operator belum
+    dibuat (sebelum installer dijalankan), token uji lama masih diterima
+    supaya tombol Telegram tetap berfungsi, dengan peringatan di log.
+    """
+    if _read_token(OPERATOR_TOKEN_PATH):
+        return _token_ok(supplied, OPERATOR_TOKEN_PATH)
+    logging.warning("[AUTH] %s belum ada; memakai token uji untuk operator.", OPERATOR_TOKEN_PATH)
+    return _token_ok(supplied, IDS_TEST_TOKEN_PATH)
+
+
+def _supplied_token():
+    return request.headers.get("X-GARDA-Operator-Token") or request.headers.get("X-IDS-Test-Token", "")
+
+
+# ─── ENDPOINT /register-test-client ──────────────────────
 @app.route("/register-test-client", methods=["POST"])
 def register_test_client():
-    supplied_token = request.headers.get("X-IDS-Test-Token", "")
-
-    try:
-        with open(IDS_TEST_TOKEN_PATH, "r", encoding="utf-8") as f:
-            expected_token = f.read().strip()
-    except OSError:
-        expected_token = ""
-
-    if (
-        not expected_token
-        or not secrets.compare_digest(supplied_token, expected_token)
-    ):
+    if not _token_ok(request.headers.get("X-IDS-Test-Token", ""), IDS_TEST_TOKEN_PATH):
         return jsonify({"ok": False, "error": "unauthorized"}), 401
 
     raw_ip = request.remote_addr or ""
@@ -820,7 +1139,7 @@ def register_test_client():
     except ValueError:
         return jsonify({"ok": False, "error": "invalid source IP"}), 400
 
-    if source != ipaddress.ip_address("10.200.0.2"):
+    if str(source) not in IDS_TEST_ALLOWED_SOURCES:
         return jsonify({"ok": False, "error": "outside lab subnet"}), 403
 
     source_ip = str(source)
@@ -850,6 +1169,17 @@ def health():
 def terima_data():
     global current_label
     server_time = time.time()
+
+    if DATA_ALLOWED_IPS and (request.remote_addr or "") not in DATA_ALLOWED_IPS:
+        return jsonify({"status": "error", "error": "source not allowed"}), 403
+
+    if TELEMETRY_HMAC_KEY:
+        supplied_sig = request.headers.get("X-GARDA-Signature", "")
+        expected_sig = hmac.new(
+            TELEMETRY_HMAC_KEY.encode("utf-8"), request.get_data(), hashlib.sha256
+        ).hexdigest()
+        if not hmac.compare_digest(supplied_sig, expected_sig):
+            return jsonify({"status": "error", "error": "bad signature"}), 401
 
     data = request.get_json(silent=True)
     if not data:
@@ -889,6 +1219,7 @@ def terima_data():
         final_st    = update_ids_state(temp_status)
 
     src_ip = "unknown"
+    attribution = "none"
 
     # Tentukan source IP hanya dari klien uji yang terdaftar.
     if final_st in ("CONFIRMED DOS ATTACK", "DOS ATTACK IN PROGRESS",
@@ -897,11 +1228,17 @@ def terima_data():
             registered_ip = ids_test_source_ip
             registered_at = ids_test_registered_at
 
-        if (
+        flow_ip, _flow_info = flow_attribution()
+        if flow_ip:
+            # Lalu lintas penguji -> ESP32 benar-benar terlihat di firewall.
+            src_ip = flow_ip
+            attribution = "flow"
+        elif (
             registered_ip
             and time.monotonic() - registered_at <= IDS_TEST_TTL_SECONDS
         ):
             src_ip = registered_ip
+            attribution = "registration"
 
     with ids_lock:
         obs_attack_counter = IDS_ATTACK_COUNTER
@@ -940,7 +1277,7 @@ def terima_data():
     with ips_lock:
         obs_ips_action = ips_last_action
     obs_block_status = ips_get_block_status()
-    obs_cooldown_status = ips_get_set_status("cooldown_guard")
+    obs_cooldown_status = ips_get_set_status(IPS_RECENT_SET)
     GARDA.observe_ips_action(
         case_id=case_id,
         ips_counter=obs_ips_counter,
@@ -981,6 +1318,9 @@ def terima_data():
         atk_ctr, rec_ctr, device_id=device_id,
         esp32_heap=esp32_heap_usage, esp32_cpu=esp32_cpu_load,
         pi_cpu=pi_cpu_now, pi_mem=pi_mem_now,
+        http_success_rate=http_success_rate, communication_loss=communication_loss,
+        timeout_rate=timeout_rate, network_health=network_health,
+        src_ip_display=f"{src_ip} ({attribution})",
     )
 
     row = {
@@ -1007,8 +1347,17 @@ def terima_data():
         "timeout_rate"       : round(timeout_rate,       1),
         "network_health"     : round(network_health,     1),
     }
+    _, flow_info = flow_attribution()
     GARDA.write_telemetry(
         row, case_id, src_ip,
+        attribution=attribution,
+        flow_pps=flow_info.get("observe_pps"),
+        dropped_pps=flow_info.get("drop_pps"),
+        ips_action=obs_ips_action,
+        block_active=obs_block_status,
+        label=current_label,
+        run_id=current_run_id,
+        scenario=current_scenario,
         ips_counter=obs_ips_counter,
         ips_threshold=IPS_ATTACK_THRESHOLD,
         ids_threshold=ATTACK_CONFIRM_THRESHOLD,
@@ -1033,20 +1382,10 @@ def terima_data():
 # ─── ENDPOINT /setlabel ──────────────────────────────────
 @app.route("/setlabel", methods=["POST"])
 def set_label():
-    global current_label
+    global current_label, current_run_id, current_scenario
 
-    supplied_token = request.headers.get("X-IDS-Test-Token", "")
-
-    try:
-        with open(IDS_TEST_TOKEN_PATH, "r", encoding="utf-8") as f:
-            expected_token = f.read().strip()
-    except OSError:
-        expected_token = ""
-
-    if (
-        not expected_token
-        or not secrets.compare_digest(supplied_token, expected_token)
-    ):
+    supplied = _supplied_token()
+    if not (_token_ok(supplied, IDS_TEST_TOKEN_PATH) or _token_ok(supplied, OPERATOR_TOKEN_PATH)):
         return jsonify({"ok": False, "error": "unauthorized"}), 401
 
     data = request.get_json(silent=True)
@@ -1057,7 +1396,25 @@ def set_label():
     if new_label not in ["normal", "dos"]:
         return jsonify({"error": "Label harus 'normal' atau 'dos'"}), 400
 
+    previous_label = current_label
     current_label = new_label
+    run_id = str(data.get("run_id", ""))[:64] or None
+    scenario = str(data.get("scenario", ""))[:64] or None
+    if new_label == "dos":
+        current_run_id, current_scenario = run_id, scenario
+    else:
+        current_run_id, current_scenario = None, None
+    try:
+        # Ground truth eksperimen: setiap pergantian label tercatat dengan waktu.
+        emit_event(
+            "LABEL_CHANGED", None,
+            label=new_label, previous_label=previous_label,
+            run_id=run_id,
+            scenario=scenario,
+            source_ip=request.remote_addr,
+        )
+    except Exception:
+        logging.exception("[LABEL] Gagal mencatat LABEL_CHANGED")
     color = GR if new_label == "normal" else RE
     print(f"\n{color}{BO}{'═'*50}{R}")
     print(f"{color}{BO}  📌 LABEL MODE → {new_label.upper()}{R}")
@@ -1070,18 +1427,7 @@ def ignore_ips_attack():
     global IPS_IGNORE_ACTIVE, IPS_IGNORE_CASE_ID
     global IPS_BLOCK_TRIGGERED, ips_last_action
 
-    supplied_token = request.headers.get("X-IDS-Test-Token", "")
-
-    try:
-        with open(IDS_TEST_TOKEN_PATH, "r", encoding="utf-8") as f:
-            expected_token = f.read().strip()
-    except OSError:
-        expected_token = ""
-
-    if (
-        not expected_token
-        or not secrets.compare_digest(supplied_token, expected_token)
-    ):
+    if not _operator_token_ok(_supplied_token()):
         return jsonify({"ok": False, "error": "unauthorized"}), 401
 
     data = request.get_json(silent=True)
@@ -1104,7 +1450,9 @@ def ignore_ips_attack():
         "RECOVERY_MONITORING",
     }
 
-    if current_state not in active_states:
+    # Blokir bisa masih aktif walaupun telemetri sudah NORMAL (penyerang
+    # sudah dibuang di firewall), jadi IGNORE tetap diizinkan saat itu.
+    if current_state not in active_states and ips_get_block_status() is not True:
         return jsonify({
             "ok": False,
             "error": "no active attack cycle",
@@ -1120,7 +1468,7 @@ def ignore_ips_attack():
 
     with ips_lock:
         block_status = ips_get_block_status()
-        cooldown_status = ips_get_set_status("cooldown_guard")
+        cooldown_status = ips_get_set_status(IPS_RECENT_SET)
 
         if block_status is None or cooldown_status is None:
             ips_last_action = "ERROR_IGNORE_CHECK"
@@ -1141,7 +1489,7 @@ def ignore_ips_attack():
         if cooldown_status:
             commands.append(
                 f"delete element inet {IPS_NFT_TABLE} "
-                f"cooldown_guard {{ {src_ip} }}"
+                f"{IPS_RECENT_SET} {{ {src_ip} }}"
             )
 
         if commands:
@@ -1208,6 +1556,8 @@ def status():
         atk_ctr   = IDS_ATTACK_COUNTER
         rec_ctr   = IDS_RECOVERY_COUNTER
 
+    with ips_lock:
+        last_action = ips_last_action
     with ips_counter_lock:
         ips_atk_ctr = IPS_ATTACK_COUNTER
         ips_triggered = IPS_BLOCK_TRIGGERED
@@ -1230,29 +1580,87 @@ def status():
         "ips_block_triggered": ips_triggered,
         "ips_ignore_active": ips_ignored,
         "ips_ignore_case_id": ips_ignore_case,
-        "ips_last_action": ips_last_action,
+        "ips_last_action": last_action,
         "csv_file"         : CSV_FILE,
     }), 200
 
 # ─── GARDA OBSERVABILITY READ-ONLY API ────────────────────
+DASHBOARD_ALLOWED_NETS = [
+    ipaddress.ip_network(x.strip(), strict=False)
+    for x in cfg(
+        "GARDA_DASHBOARD_ALLOWED_NETS",
+        # Loopback sengaja TIDAK termasuk: tunnel seperti ngrok masuk lewat
+        # 127.0.0.1 (temuan L5). Buka dashboard lewat IP LAN Pi.
+        "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10",
+    ).split(",") if x.strip()
+]
+_PROXY_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "Ngrok-Trace-Id",
+                  "X-Forwarded-Host")
+
+
 def _garda_api_private_only():
+    # Permintaan lewat tunnel/proxy (misalnya ngrok) terlihat seperti
+    # localhost, jadi header proxy membuatnya ditolak (temuan L5).
+    if any(request.headers.get(h) for h in _PROXY_HEADERS):
+        return False
+    host = (request.host or "").lower()
+    if any(x in host for x in ("ngrok", "trycloudflare", "loca.lt")):
+        return False
     try:
         client_ip = ipaddress.ip_address(request.remote_addr or "")
-        return client_ip.is_private or client_ip.is_loopback
     except ValueError:
         return False
+    return any(client_ip in net for net in DASHBOARD_ALLOWED_NETS)
+
+
+TELEGRAM_HEARTBEAT_FILE = cfg(
+    "GARDA_TELEGRAM_HEARTBEAT", "/var/lib/garda-iot/telegram_heartbeat.json"
+)
+
+
+def _telegram_heartbeat():
+    try:
+        with open(TELEGRAM_HEARTBEAT_FILE, "r", encoding="utf-8") as f:
+            hb = json.load(f)
+        hb["age_seconds"] = round(max(0.0, time.time() - float(hb.get("unix", 0))), 1)
+        hb["alive"] = hb["age_seconds"] <= 90
+        return hb
+    except (OSError, ValueError, TypeError):
+        return {"alive": False, "age_seconds": None}
+
+
+def _live_status():
+    with ids_lock:
+        ids_state, atk, rec = IDS_STATE, IDS_ATTACK_COUNTER, IDS_RECOVERY_COUNTER
+    with ips_counter_lock:
+        ips_ctr, ignore = IPS_ATTACK_COUNTER, IPS_IGNORE_ACTIVE
+    with ips_lock:
+        action = ips_last_action
+    _, flow = flow_attribution()
+    return {
+        "ids_state": ids_state,
+        "attack_counter": atk, "attack_threshold": ATTACK_CONFIRM_THRESHOLD,
+        "recovery_counter": rec, "recovery_threshold": RECOVERY_NORMAL_THRESHOLD,
+        "confirm_mode": IDS_CONFIRM_MODE,
+        "ips_counter": ips_ctr, "ips_threshold": IPS_ATTACK_THRESHOLD,
+        "ips_last_action": action, "ips_ignore_active": ignore,
+        "current_label": current_label,
+        "flow": flow,
+        "telegram": _telegram_heartbeat(),
+    }
 
 
 @app.route("/garda/dashboard", methods=["GET"])
 def garda_dashboard():
     if not _garda_api_private_only():
         return jsonify({"error": "private network only"}), 403
-    return send_from_directory("/opt/garda-iot", "dashboard.html")
+    folder = _HERE if os.path.exists(os.path.join(_HERE, "dashboard.html")) else "/opt/garda-iot"
+    return send_from_directory(folder, "dashboard.html")
 
 
 @app.route("/garda/api/manager-health", methods=["POST"])
 def garda_api_manager_health():
-    if request.remote_addr != "192.168.1.78":
+    if request.remote_addr != WAZUH_IP:
         return jsonify({"error": "manager source IP not allowed"}), 403
     try:
         with open("/etc/garda-iot/manager-health.token", "r", encoding="utf-8") as f:
@@ -1280,14 +1688,22 @@ def garda_api_summary():
 def garda_api_status():
     if not _garda_api_private_only():
         return jsonify({"error": "private network only"}), 403
-    return jsonify({"server": "running", "observability": GARDA.status(), "health": health_snapshot()}), 200
+    return jsonify({
+        "server": "running",
+        "observability": GARDA.status(),
+        "health": health_snapshot(),
+        "live": _live_status(),
+    }), 200
 
 
 @app.route("/garda/api/cases", methods=["GET"])
 def garda_api_cases():
     if not _garda_api_private_only():
         return jsonify({"error": "private network only"}), 403
-    return jsonify({"cases": cases_snapshot(int(request.args.get("limit", 200)))}), 200
+    show_all = request.args.get("all", "0").lower() in ("1", "true", "yes")
+    return jsonify({"cases": cases_snapshot(
+        int(request.args.get("limit", 200)), confirmed_only=not show_all
+    )}), 200
 
 
 @app.route("/garda/api/events", methods=["GET"])
@@ -1323,7 +1739,7 @@ def garda_api_firewall():
         target_ip=IPS_PROTECTED_IP,
         table=IPS_NFT_TABLE,
         block_set=IPS_NFT_SET,
-        cooldown_set="cooldown_guard",
+        cooldown_set=IPS_RECENT_SET,
     )), 200
 
 

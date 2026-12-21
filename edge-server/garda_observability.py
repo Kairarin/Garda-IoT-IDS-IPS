@@ -30,6 +30,12 @@ IP_KV_RE = re.compile(r'\bip=([^\s]+)')
 ACTION_RE = re.compile(r'\baction=([^\s]+)')
 MESSAGE_RE = re.compile(r'\bmessage=(\d+)')
 
+PRODUCER = 'garda-iot'
+SCHEMA_VERSION = 2
+_POLL_ERROR_LAST = 0.0
+_POLL_ERROR_SUPPRESSED = 0
+POLL_ERROR_MIN_INTERVAL = 60.0
+
 _SUMMARY_CACHE_MTIME: int | None = None
 _SUMMARY_CACHE_VALUE: dict[str, Any] | None = None
 
@@ -56,6 +62,13 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
     payload = (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode('utf-8')
     fd = os.open(str(path), os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o664)
     try:
+        if os.geteuid() == 0:
+            # Proses root (Telegram controller / Active Response) tidak boleh
+            # membuat file yang lalu tidak bisa ditulis server (user biasa).
+            st = os.fstat(fd)
+            if st.st_uid == 0:
+                parent = os.stat(path.parent)
+                os.fchown(fd, parent.st_uid, parent.st_gid)
         os.fchmod(fd, 0o664)
         os.write(fd, payload)
     finally:
@@ -64,10 +77,15 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
 
 def emit_event(event_name: str, case_id: str | None = None, **fields: Any) -> dict[str, Any]:
     timestamp, ts_unix = _now()
-    if event_name in {'DOS_CONFIRMED', 'AUTO_BLOCK', 'AUTO_BLOCK_FAILED', 'BLOCK_EXPIRED', 'UNBLOCK_APPLIED'}:
+    if event_name in {
+        'DOS_CONFIRMED', 'AUTO_BLOCK', 'AUTO_BLOCK_FAILED', 'BLOCK_EXPIRED',
+        'UNBLOCK_APPLIED', 'BLOCK_EXTENDED', 'BLOCK_NO_LONGER_ACTIVE',
+    }:
         category = 'security_event'
-    elif event_name in {'TELEGRAM_ALERT_SENT', 'TELEGRAM_ALERT_FAILED', 'TELEGRAM_POLL_ERROR'}:
+    elif event_name.startswith('TELEGRAM_'):
         category = 'notification_event'
+    elif event_name == 'LABEL_CHANGED':
+        category = 'experiment_event'
     elif event_name.startswith('IGNORE') or event_name in {'EXPIRED_NO_ACTION', 'BLOCK_DISABLED'}:
         category = 'operator_action'
     elif event_name == 'STATE_TRANSITION':
@@ -75,6 +93,8 @@ def emit_event(event_name: str, case_id: str | None = None, **fields: Any) -> di
     else:
         category = 'system_event'
     record = {
+        'producer': PRODUCER,
+        'schema_version': SCHEMA_VERSION,
         'timestamp': timestamp,
         'timestamp_unix': round(ts_unix, 3),
         'event_type': category,
@@ -267,9 +287,15 @@ class GardaObservability:
         self, row: dict[str, Any], case_id: str | None, src_ip: str,
         ips_counter: int | None = None, ips_threshold: int = 20,
         ids_threshold: int = 10, recovery_threshold: int = 5,
+        attribution: str | None = None, flow_pps: float | None = None,
+        dropped_pps: float | None = None, ips_action: str | None = None,
+        block_active: bool | None = None, label: str | None = None,
+        run_id: str | None = None, scenario: str | None = None,
     ) -> None:
         timestamp, ts_unix = _now()
         record = {
+            'producer': PRODUCER,
+            'schema_version': SCHEMA_VERSION,
             'timestamp': timestamp,
             'timestamp_unix': row.get('timestamp_unix', ts_unix),
             'event_type': 'telemetry',
@@ -298,6 +324,15 @@ class GardaObservability:
             'communication_loss': row.get('communication_loss'),
             'timeout_rate': row.get('timeout_rate'),
             'network_health': row.get('network_health'),
+            # v2: bukti atribusi + aksi IPS per sampel (untuk dashboard Wazuh)
+            'attribution': attribution,
+            'flow_pps': flow_pps,
+            'dropped_pps': dropped_pps,
+            'ips_action': ips_action,
+            'block_active': block_active,
+            'label': label,
+            'run_id': run_id,
+            'scenario': scenario,
         }
         _append_jsonl(TELEMETRY_FILE, record)
         if case_id:
@@ -414,6 +449,11 @@ class GardaObservability:
         for event_name, event_case_id, fields in to_emit:
             emit_event(event_name, event_case_id, **fields)
 
+    def block_case_id(self) -> str | None:
+        """Case yang memiliki blokir aktif (dipakai event BLOCK_EXTENDED)."""
+        state = _read_state()
+        return state.get('last_block_case_id') or state.get('active_case_id')
+
     def status(self) -> dict[str, Any]:
         state = _read_state()
         age = None
@@ -474,7 +514,9 @@ def read_telemetry(case_id: str | None = None, limit: int = 1000) -> list[dict[s
     return sorted(records, key=lambda x: x.get('timestamp_unix', 0))
 
 
-def cases_snapshot(limit: int = 500) -> list[dict[str, Any]]:
+def cases_snapshot(limit: int = 500, confirmed_only: bool = True) -> list[dict[str, Any]]:
+    """Daftar insiden. Default hanya case yang mencapai DOS_CONFIRMED, supaya
+    anomali singkat (UNDER MONITORING lalu normal) tidak membanjiri daftar."""
     events = read_events(limit=5000)
     cases: dict[str, dict[str, Any]] = {}
     for event in events:
@@ -492,7 +534,17 @@ def cases_snapshot(limit: int = 500) -> list[dict[str, Any]]:
         if event.get('device_id'):
             item['device_id'] = event['device_id']
         item['events'].append(event.get('event_name'))
-    return sorted(cases.values(), key=lambda x: x.get('first_event_at') or '', reverse=True)[:max(1, min(limit, 1000))]
+    items = list(cases.values())
+    for item in items:
+        names = set(item['events'])
+        item['confirmed'] = 'DOS_CONFIRMED' in names
+        item['blocked'] = 'AUTO_BLOCK' in names
+        item['ignored'] = 'IGNORE_APPLIED' in names
+        item['telegram_sent'] = 'TELEGRAM_ALERT_SENT' in names
+        item['recovered'] = 'RECOVERY_COMPLETE' in names
+    if confirmed_only:
+        items = [x for x in items if x['confirmed']]
+    return sorted(items, key=lambda x: x.get('first_event_at') or '', reverse=True)[:max(1, min(limit, 1000))]
 
 
 def operator_audit_snapshot(case_id: str) -> dict[str, Any]:
@@ -578,6 +630,8 @@ def summary_snapshot() -> dict[str, Any]:
     counts = {
         'incidents': set(), 'blocks': 0, 'block_failures': 0,
         'ignores': 0, 'ignore_failures': 0, 'events': 0,
+        'telegram_sent': 0, 'telegram_failed': 0, 'block_extended': 0,
+        'anomalies': 0,
     }
     per_case: dict[str, dict[str, float]] = {}
     try:
@@ -602,6 +656,14 @@ def summary_snapshot() -> dict[str, Any]:
                     counts['ignores'] += 1
                 elif name == 'IGNORE_FAILED':
                     counts['ignore_failures'] += 1
+                elif name == 'TELEGRAM_ALERT_SENT':
+                    counts['telegram_sent'] += 1
+                elif name == 'TELEGRAM_ALERT_FAILED':
+                    counts['telegram_failed'] += 1
+                elif name == 'BLOCK_EXTENDED':
+                    counts['block_extended'] += 1
+                elif name == 'ANOMALY_DETECTED':
+                    counts['anomalies'] += 1
                 if cid and ts is not None and name in {
                     'ANOMALY_DETECTED', 'DOS_CONFIRMED', 'AUTO_BLOCK', 'RECOVERY_COMPLETE'
                 }:
@@ -640,6 +702,10 @@ def summary_snapshot() -> dict[str, Any]:
         'mttd_seconds': avg(detection),
         'mttb_seconds': avg(blocking),
         'mttr_seconds': avg(recovery),
+        'telegram_alert_sent': int(counts['telegram_sent']),
+        'telegram_alert_failed': int(counts['telegram_failed']),
+        'block_extended': int(counts['block_extended']),
+        'anomalies_detected': int(counts['anomalies']),
         'events_scanned': int(counts['events']),
         'scope': 'all_persisted_events_since_observability_install',
     }
@@ -692,7 +758,7 @@ def firewall_snapshot(
     history = [e for e in events if e.get('event_name') in {
         'AUTO_BLOCK', 'AUTO_BLOCK_FAILED', 'BLOCK_EXPIRED',
         'UNBLOCK_APPLIED', 'BLOCK_NO_LONGER_ACTIVE', 'IGNORE_REQUEST',
-        'IGNORE_APPLIED', 'IGNORE_FAILED'
+        'IGNORE_APPLIED', 'IGNORE_FAILED', 'BLOCK_EXTENDED',
     }]
     return {
         'firewall': 'nftables', 'attacker_ip': attacker_ip,
@@ -817,8 +883,18 @@ def record_external_log(source: str, message: str) -> None:
         event_name = 'BLOCK_DISABLED'
         extra['note'] = 'Telegram BLOCK action is intentionally disabled; no firewall change was made.'
     elif 'GET_UPDATES_ERROR' in message:
+        # Error polling bisa ribuan per hari saat internet putus; catat
+        # paling sering sekali per menit beserta jumlah yang dilewati.
+        global _POLL_ERROR_LAST, _POLL_ERROR_SUPPRESSED
+        now = time.time()
+        if now - _POLL_ERROR_LAST < POLL_ERROR_MIN_INTERVAL:
+            _POLL_ERROR_SUPPRESSED += 1
+            return
         event_name = 'TELEGRAM_POLL_ERROR'
         extra['detail'] = message[:400]
+        extra['suppressed_since_last'] = _POLL_ERROR_SUPPRESSED
+        _POLL_ERROR_LAST = now
+        _POLL_ERROR_SUPPRESSED = 0
     elif 'ALERT_SENT' not in message and 'AR_PROCESS_STARTED' not in message and 'IGNORE' in message:
         # Avoid recording arbitrary debug chatter as an action.
         return

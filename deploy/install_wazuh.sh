@@ -51,7 +51,9 @@ logtest_case() {  # logtest_case "<baris log>" "<pola yang wajib ada di output>"
   fi
 }
 run_logtests() {
-  local now; now="$(date -Iseconds)"
+  # Format sama dengan server.py (tanpa zona waktu); dengan zona waktu Wazuh
+  # memotong header dan decoder tidak cocok.
+  local now; now="$(date +%Y-%m-%dT%H:%M:%S)"
   logtest_case "$now CONFIRMED_DOS_ATTACK src_ip=10.200.0.2 rtt_ms=350 cpu_load=12.0 device=ESP32-IDS-01 case_id=GARDA-20261221-000001" "id: '100100'" || return 1
   logtest_case "$now CONFIRMED_DOS_ATTACK src_ip=10.200.0.2 rtt_ms=350 cpu_load=12.0 device=ESP32-IDS-01" "srcip: '10.200.0.2'" || return 1
   logtest_case '{"producer":"garda-iot","schema_version":2,"event_type":"security_event","event_name":"DOS_CONFIRMED","case_id":"GARDA-20261221-000001","src_ip":"10.200.0.2","rtt_ms":350}' "id: '100102'" || return 1

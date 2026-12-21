@@ -15,7 +15,7 @@ Firmware ESP32 **tidak diubah**. Penyerang tetap namespace `ids-attacker`
 | L3 IP penyerang sering `unknown` | Atribusi dari lalu lintas nyata: counter nftables `garda_observe` menghitung paket namespace penguji → ESP32. Field `attribution` (`flow` / `registration` / `none`) tercatat di setiap sampel telemetri. |
 | Celah IPS (blokir lepas saat serangan berlanjut, serangan putus-sambung) | Watchdog membaca counter `garda_drop`; selama penyerang masih mengirim, blokir diperpanjang (event `BLOCK_EXTENDED`). Pelaku berulang diblokir setelah 1 sampel (bukan 20). Pasang/perpanjang blokir dalam satu transaksi nft (tanpa jeda). |
 | L4 Telegram hanya 68% terkirim | Controller Telegram menjadi pengirim utama, membaca event langsung dari Pi (tidak bergantung Wazuh/laptop). Outbox di disk + retry. Tetap kirim walau IP belum dikenali. Pesan lanjutan: Auto Block, blokir diperpanjang, blokir berakhir, pulih. Active Response Wazuh menjadi cadangan saja (tanpa pesan ganda). |
-| L5 ngrok membuka dashboard ke internet | Dashboard/API menolak permintaan lewat proxy/tunnel dan loopback; installer mematikan ngrok. |
+| L5 ngrok membuka dashboard ke internet | Dashboard/API menolak permintaan lewat proxy/tunnel dan loopback. ngrok tidak dimatikan otomatis (bisa jadi jalur SSH); matikan dengan `GARDA_STOP_NGROK=1` saat berada di LAN. |
 | L6 skrip serangan memakai token yang sama dengan IGNORE | Token operator terpisah (`/etc/garda-iot/operator.token`). Skrip serangan tidak bisa lagi memanggil `/ignore`. |
 | L7 token bot di `/usr/local/bin/ids_alert.sh` | Skrip lama dipindah ke folder backup (izin 600). **Tetap ganti token bot di BotFather.** |
 | L8 `/var/log/ids_alerts.log` mode 666 | Menjadi 640. |

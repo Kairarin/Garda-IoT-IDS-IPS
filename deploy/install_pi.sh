@@ -23,6 +23,8 @@
 #     sudo bash /var/backups/garda-fase1-<waktu>/rollback.sh
 # =====================================================================
 set -euo pipefail
+# Tetap lanjut walau koneksi SSH putus di tengah instalasi.
+trap '' HUP
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 GARDA_USER="${GARDA_USER:-${SUDO_USER:-zidan}}"
@@ -225,12 +227,16 @@ if [ -f /usr/local/bin/ids_alert.sh ]; then
   chmod 600 "$BACKUP/files/usr/local/bin/ids_alert.sh"
   ok "Skrip lama ids_alert.sh (berisi token bot) dipindah ke backup (temuan L7)"
 fi
+# ngrok TIDAK dimatikan otomatis: bisa jadi itu jalur SSH Anda dari luar rumah.
+# Dashboard sudah menolak akses lewat tunnel. Untuk mematikannya (saat di LAN):
+#   sudo GARDA_STOP_NGROK=1 bash deploy/install_pi.sh
 if pgrep -x ngrok >/dev/null; then
-  pkill -x ngrok || true
-  for u in ngrok.service ngrok@"$GARDA_USER".service; do
-    systemctl list-unit-files "$u" >/dev/null 2>&1 && systemctl disable --now "$u" 2>/dev/null || true
-  done
-  ok "ngrok dihentikan (temuan L5)"
+  if [ "${GARDA_STOP_NGROK:-0}" = 1 ]; then
+    pkill -x ngrok || true
+    ok "ngrok dihentikan (temuan L5)"
+  else
+    warn "ngrok masih berjalan (dibiarkan agar akses SSH jarak jauh tidak putus)"
+  fi
 fi
 
 # ---------- 5. Service ----------

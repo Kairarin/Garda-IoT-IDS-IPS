@@ -214,7 +214,13 @@ touch /var/log/ids_alerts.log; chown "$GARDA_USER:$GARDA_USER" /var/log/ids_aler
 ok "File terpasang; ids_alerts.log sekarang 640 (temuan L8)"
 
 # sudo nft tanpa password untuk server (IPS)
-echo "$GARDA_USER ALL=(root) NOPASSWD: /usr/sbin/nft" > /tmp/garda-nft.$$
+# !pam_session: server memanggil nft berkali-kali per menit; tanpa ini setiap
+# panggilan menjadi alert Wazuh "session opened/closed" (5501/5502). Jejak
+# audit sudo (5402) tetap ada.
+{
+  echo "$GARDA_USER ALL=(root) NOPASSWD: /usr/sbin/nft"
+  echo "Defaults!/usr/sbin/nft !pam_session"
+} > /tmp/garda-nft.$$
 if visudo -cf /tmp/garda-nft.$$ >/dev/null; then
   install -m 440 /tmp/garda-nft.$$ /etc/sudoers.d/garda-nft
 fi

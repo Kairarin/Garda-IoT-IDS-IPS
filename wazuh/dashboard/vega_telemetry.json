@@ -4,6 +4,8 @@
     "text": "Telemetri ESP32 (real-time)",
     "anchor": "start"
   },
+  "autosize": "none",
+  "padding": 10,
   "data": {
     "url": {
       "index": "wazuh-alerts-*",
@@ -109,7 +111,7 @@
     }
   },
   "spec": {
-    "width": 900,
+    "width": 1100,
     "height": 90,
     "layer": [
       {

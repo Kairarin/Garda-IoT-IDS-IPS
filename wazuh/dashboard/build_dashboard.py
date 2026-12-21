@@ -60,6 +60,8 @@ STATE_COLORS = {
 telemetry_spec = {
     "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
     "title": {"text": "Telemetri ESP32 (real-time)", "anchor": "start"},
+    "autosize": "none",
+    "padding": 10,
     "data": {
         "url": {
             "index": INDEX,
@@ -87,7 +89,7 @@ telemetry_spec = {
                       "sort": ["Interval (ms)", "RTT (ms)", "Jitter (ms)", "Packet rate (pps)"],
                       "header": {"labelAngle": 0, "labelAlign": "left", "labelFontWeight": "bold"}}},
     "spec": {
-        "width": 900, "height": 90,
+        "width": 1100, "height": 90,
         "layer": [
             {"mark": {"type": "line", "strokeWidth": 1.5, "color": "#62a8e8"},
              "encoding": {"x": {"field": "t", "type": "temporal", "title": None,
@@ -113,6 +115,8 @@ EVENTS = ["DOS_CONFIRMED", "AUTO_BLOCK", "BLOCK_EXTENDED", "BLOCK_EXPIRED", "IGN
 counts_spec = {
     "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
     "title": {"text": "Jumlah event (rentang waktu dashboard)", "anchor": "start"},
+    "autosize": "none",
+    "padding": 10,
     "data": {
         "url": {
             "index": INDEX,
@@ -146,6 +150,8 @@ counts_spec = {
 status_spec = {
     "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
     "title": {"text": "Status terakhir dari Raspberry Pi", "anchor": "start"},
+    "autosize": "none",
+    "padding": 10,
     "data": {
         "url": {
             "index": INDEX,

@@ -4,6 +4,8 @@
     "text": "Status terakhir dari Raspberry Pi",
     "anchor": "start"
   },
+  "autosize": "none",
+  "padding": 10,
   "data": {
     "url": {
       "index": "wazuh-alerts-*",

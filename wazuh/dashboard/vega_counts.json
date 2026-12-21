@@ -4,6 +4,8 @@
     "text": "Jumlah event (rentang waktu dashboard)",
     "anchor": "start"
   },
+  "autosize": "none",
+  "padding": 10,
   "data": {
     "url": {
       "index": "wazuh-alerts-*",

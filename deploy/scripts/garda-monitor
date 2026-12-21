@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
 # GARDA-IoT · tampilan terminal live dari server yang berjalan sebagai service.
 # Pakai:  garda-monitor        (Ctrl+C untuk keluar; server tetap berjalan)
-exec journalctl -u garda-ids.service -f -n 40 -o cat
+#         garda-monitor --all  (tampilkan juga log sudo/nft)
+# Baris "pam_unix(sudo:session) session opened/closed" adalah catatan normal
+# dari sudo setiap kali server memeriksa nftables, bukan error, jadi disaring.
+if [ "${1:-}" = "--all" ]; then
+  exec journalctl -u garda-ids.service -f -n 40 -o cat
+fi
+journalctl -u garda-ids.service -f -n 40 -o cat \
+  | grep --line-buffered -vE 'pam_unix\(sudo:session\)|COMMAND=/usr/sbin/nft'

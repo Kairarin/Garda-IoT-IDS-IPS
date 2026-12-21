@@ -129,12 +129,19 @@ counts_spec = {
         },
         "format": {"property": "aggregations.ev.buckets"},
     },
+    # Saat belum ada insiden, Vega memberi peringatan "Infinite extent" yang
+    # tampil sebagai banner. Sumbu sudah diberi domain tetap, jadi aman disembunyikan.
+    "config": {"kibana": {"hideWarnings": True}},
     "width": 380,
     "height": {"step": 22},
     "layer": [
         {"mark": {"type": "bar", "cornerRadiusEnd": 3},
-         "encoding": {"y": {"field": "key", "type": "nominal", "sort": EVENTS, "title": None},
-                      "x": {"field": "doc_count", "type": "quantitative", "title": None},
+         # Domain tetap: tanpa insiden di rentang waktu, panel tetap menampilkan
+         # semua jenis event dengan nilai 0 (bukan peringatan "Infinite extent").
+         "encoding": {"y": {"field": "key", "type": "nominal", "sort": EVENTS, "title": None,
+                            "scale": {"domain": EVENTS}},
+                      "x": {"field": "doc_count", "type": "quantitative", "title": None,
+                            "stack": None, "scale": {"domain": {"unionWith": [0, 1]}}},
                       "color": {"field": "key", "type": "nominal", "legend": None,
                                 "scale": {"domain": EVENTS,
                                           "range": ["#e5484d", "#b3262b", "#f08c3a", "#8a8f98", "#e0b341",

@@ -59,6 +59,11 @@
       "property": "aggregations.ev.buckets"
     }
   },
+  "config": {
+    "kibana": {
+      "hideWarnings": true
+    }
+  },
   "width": 380,
   "height": {
     "step": 22
@@ -85,12 +90,35 @@
             "AUTO_BLOCK_FAILED",
             "RECOVERY_COMPLETE"
           ],
-          "title": null
+          "title": null,
+          "scale": {
+            "domain": [
+              "DOS_CONFIRMED",
+              "AUTO_BLOCK",
+              "BLOCK_EXTENDED",
+              "BLOCK_EXPIRED",
+              "IGNORE_APPLIED",
+              "EXPIRED_NO_ACTION",
+              "TELEGRAM_ALERT_SENT",
+              "TELEGRAM_ALERT_FAILED",
+              "AUTO_BLOCK_FAILED",
+              "RECOVERY_COMPLETE"
+            ]
+          }
         },
         "x": {
           "field": "doc_count",
           "type": "quantitative",
-          "title": null
+          "title": null,
+          "stack": null,
+          "scale": {
+            "domain": {
+              "unionWith": [
+                0,
+                1
+              ]
+            }
+          }
         },
         "color": {
           "field": "key",

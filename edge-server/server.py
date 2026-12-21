@@ -404,6 +404,34 @@ def ips_get_block_status():
     return ips_get_set_status(IPS_NFT_SET)
 
 
+# Cache singkat untuk jalur telemetri. Setiap "sudo nft" menghasilkan 3 alert
+# Wazuh (PAM session opened/closed + sudo), dan telemetri datang ~2x per
+# detik. Aksi block/unblock/IGNORE tetap memanggil nft langsung.
+_SET_STATUS_TTL = 2.0
+_set_status_cache = {}
+_set_status_cache_lock = threading.Lock()
+
+
+def ips_get_set_status_cached(set_name):
+    now = time.monotonic()
+    with _set_status_cache_lock:
+        hit = _set_status_cache.get(set_name)
+        if hit is not None and now - hit[0] < _SET_STATUS_TTL:
+            return hit[1]
+    value = ips_get_set_status(set_name)
+    with _set_status_cache_lock:
+        if value is None:
+            _set_status_cache.pop(set_name, None)
+        else:
+            _set_status_cache[set_name] = (time.monotonic(), value)
+    return value
+
+
+def ips_invalidate_set_cache():
+    with _set_status_cache_lock:
+        _set_status_cache.clear()
+
+
 def _nft_batch(commands):
     """Jalankan beberapa perintah nft sebagai satu transaksi atomik."""
     result = subprocess.run(
@@ -414,6 +442,7 @@ def _nft_batch(commands):
         timeout=5,
         check=False,
     )
+    ips_invalidate_set_cache()
     return result
 
 
@@ -1278,8 +1307,8 @@ def terima_data():
         obs_ips_counter = IPS_ATTACK_COUNTER
     with ips_lock:
         obs_ips_action = ips_last_action
-    obs_block_status = ips_get_block_status()
-    obs_cooldown_status = ips_get_set_status(IPS_RECENT_SET)
+    obs_block_status = ips_get_set_status_cached(IPS_NFT_SET)
+    obs_cooldown_status = ips_get_set_status_cached(IPS_RECENT_SET)
     GARDA.observe_ips_action(
         case_id=case_id,
         ips_counter=obs_ips_counter,
@@ -1507,6 +1536,7 @@ def ignore_ips_attack():
                     timeout=5,
                     check=False
                 )
+                ips_invalidate_set_cache()
 
                 if result.returncode != 0:
                     ips_last_action = "ERROR_IGNORE_NFT"

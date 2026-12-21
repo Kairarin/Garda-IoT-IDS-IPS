@@ -56,10 +56,13 @@ run_logtests() {
   local now; now="$(date +%Y-%m-%dT%H:%M:%S)"
   logtest_case "$now CONFIRMED_DOS_ATTACK src_ip=10.200.0.2 rtt_ms=350 cpu_load=12.0 device=ESP32-IDS-01 case_id=GARDA-20261221-000001" "id: '100100'" || return 1
   logtest_case "$now CONFIRMED_DOS_ATTACK src_ip=10.200.0.2 rtt_ms=350 cpu_load=12.0 device=ESP32-IDS-01" "srcip: '10.200.0.2'" || return 1
-  logtest_case '{"producer":"garda-iot","schema_version":2,"event_type":"security_event","event_name":"DOS_CONFIRMED","case_id":"GARDA-20261221-000001","src_ip":"10.200.0.2","rtt_ms":350}' "id: '100102'" || return 1
-  logtest_case '{"producer":"garda-iot","schema_version":2,"event_type":"security_event","event_name":"BLOCK_EXTENDED","case_id":"GARDA-20261221-000001","src_ip":"10.200.0.2","dropped_pps":15.2}' "id: '100117'" || return 1
-  logtest_case '{"producer":"garda-iot","schema_version":2,"event_type":"telemetry","case_id":null,"final_state":"NORMAL","rtt_ms":21,"packet_rate_pps":1.7}' "id: '100151'" || return 1
-  logtest_case '{"producer":"garda-iot","schema_version":2,"event_type":"state_transition","event_name":"STATE_TRANSITION","case_id":"GARDA-20261221-000001"}' "id: '100125'" || return 1
+  logtest_case '{"producer":"garda-iot","schema_version":2,"timestamp":"2026-12-21T12:00:00.000+07:00","event_type":"security_event","event_name":"DOS_CONFIRMED","case_id":"GARDA-20261221-000001","src_ip":"10.200.0.2","rtt_ms":350}' "id: '100102'" || return 1
+  logtest_case '{"producer":"garda-iot","schema_version":2,"timestamp":"2026-12-21T12:00:00.000+07:00","event_type":"security_event","event_name":"BLOCK_EXTENDED","case_id":"GARDA-20261221-000001","src_ip":"10.200.0.2","dropped_pps":15.2}' "id: '100117'" || return 1
+  logtest_case '{"producer":"garda-iot","schema_version":2,"timestamp":"2026-12-21T12:00:00.000+07:00","event_type":"telemetry","case_id":null,"final_state":"NORMAL","rtt_ms":21,"packet_rate_pps":1.7}' "id: '100151'" || return 1
+  logtest_case '{"producer":"garda-iot","schema_version":2,"timestamp":"2026-12-21T12:00:00.000+07:00","event_type":"state_transition","event_name":"STATE_TRANSITION","case_id":"GARDA-20261221-000001"}' "id: '100125'" || return 1
+  # Tanpa timestamp (jalur 100150) dan Suricata asli harus tetap ke 86601.
+  logtest_case '{"producer":"garda-iot","schema_version":2,"event_type":"security_event","event_name":"AUTO_BLOCK","case_id":"GARDA-20261221-000001","src_ip":"10.200.0.2"}' "id: '100103'" || return 1
+  logtest_case '{"timestamp":"2026-12-21T05:00:00.000000+0000","event_type":"alert","src_ip":"192.0.2.10","alert":{"signature":"test","severity":2}}' "id: '86601'" || return 1
 }
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
@@ -216,7 +219,7 @@ cat <<DONE
  FASE 1 TERPASANG di Wazuh Manager
 ------------------------------------------------------------------
  Dashboard : Wazuh menu > Dashboards > "GARDA-IoT · SOC near real-time"
- Rules     : 100100-100125, 100150-100151 (lihat wazuh/manager/rules/ids_rules.xml)
+ Rules     : 100100-100125, 100149-100151 (lihat wazuh/manager/rules/ids_rules.xml)
  ROLLBACK  : sudo bash $BACKUP/rollback.sh
 ==================================================================
 DONE

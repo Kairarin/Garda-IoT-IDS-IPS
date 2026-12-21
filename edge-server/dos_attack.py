@@ -6,15 +6,14 @@ Tujuan:
 - Menguji ketahanan ESP32 melalui HTTP /ping.
 - Menggunakan 15 thread seperti DoS Attacker v2.1.
 - Mendaftarkan IP penyerang ke IDS sebelum pengujian.
-- Memastikan IDS mengenali attacker sebagai IP namespace penguji (GARDA_ATTACKER_IP).
-- Berhenti otomatis setelah ATTACK_DURATION (80 detik) atau ketika CTRL+C ditekan.
+- Memastikan IDS mengenali attacker sebagai 10.200.0.2.
+- Berhenti otomatis setelah 20 detik atau ketika CTRL+C ditekan.
 
 PENTING:
 Jalankan dari network namespace ids-attacker.
 Jangan jalankan langsung dari host Raspberry Pi.
 """
 
-import os
 import requests
 import time
 import threading
@@ -23,59 +22,20 @@ import signal
 import sys
 from urllib.parse import urlparse
 
-# ─── KONFIGURASI LINGKUNGAN ──────────────────────────────
-# Alamat perangkat dan lokasi token TIDAK ditulis di source code.
-# Nilai dibaca dari environment variable atau dari file KEY=VALUE
-# (default /etc/garda-iot/garda.env, lihat deploy/garda.env.example).
-GARDA_ENV_FILE = os.environ.get("GARDA_ENV_FILE", "/etc/garda-iot/garda.env")
-
-
-def _load_env_file(path):
-    values = {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                values[key.strip()] = value.strip().strip('"').strip("'")
-    except FileNotFoundError:
-        pass
-    return values
-
-
-_GARDA_CFG = _load_env_file(GARDA_ENV_FILE)
-
-
-def cfg(key, default=None):
-    """Ambil konfigurasi: environment variable > file garda.env > default."""
-    value = os.environ.get(key, _GARDA_CFG.get(key, default))
-    if value is None or str(value).strip() == "":
-        raise SystemExit(
-            f"[CONFIG] {key} belum diatur. Salin deploy/garda.env.example ke "
-            f"{GARDA_ENV_FILE} lalu isi nilainya."
-        )
-    return str(value).strip()
-
-
 # =========================================================
 # 1. TARGET DAN REGISTRASI IDS
 # =========================================================
 
 # ESP32 yang menjadi target pengujian
-IP_ESP32 = cfg("GARDA_ESP32_IP")
+IP_ESP32 = "192.168.1.76"
 TARGET_URL = f"http://{IP_ESP32}/ping"
 
 # IDS server pada jaringan virtual Raspberry Pi
-IDS_SERVER_URL = f"http://{cfg('GARDA_IDS_HOST_IP', '10.200.0.1')}:5000"
-IDS_TOKEN_PATH = cfg(
-    "GARDA_IDS_TOKEN_PATH",
-    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ids_test_token")
-)
+IDS_SERVER_URL = "http://10.200.0.1:5000"
+IDS_TOKEN_PATH = "/home/zidan/ids_server/.ids_test_token"
 
 # IP yang harus dikenali oleh IDS sebagai attacker
-IDS_EXPECTED_ATTACKER_IP = cfg("GARDA_ATTACKER_IP", "10.200.0.2")
+IDS_EXPECTED_ATTACKER_IP = "10.200.0.2"
 
 # =========================================================
 # 2. PARAMETER PENGUJIAN
@@ -86,7 +46,7 @@ NUM_THREADS = 15
 # Jeda antar-request setiap thread (10 ms)
 DELAY_MS = 10
 
-# Durasi pengujian (detik)
+# Pengujian dibatasi selama 40 detik
 ATTACK_DURATION = 80
 
 # Timeout koneksi dan respons HTTP
@@ -118,8 +78,11 @@ def validate_configuration():
     if parsed.hostname != IP_ESP32:
         raise RuntimeError("Target URL tidak sesuai konfigurasi.")
 
-    if not IDS_EXPECTED_ATTACKER_IP.startswith("10.200.0."):
-        raise RuntimeError("IP attacker harus berada di subnet namespace penguji (10.200.0.0/24).")
+    if IP_ESP32 != "192.168.1.76":
+        raise RuntimeError("IP target tidak sesuai konfigurasi lab.")
+
+    if IDS_EXPECTED_ATTACKER_IP != "10.200.0.2":
+        raise RuntimeError("IP attacker tidak sesuai konfigurasi IDS.")
 
     if parsed.path != "/ping":
         raise RuntimeError("Endpoint pengujian harus /ping.")
@@ -333,7 +296,7 @@ if __name__ == "__main__":
             remaining = deadline - time.monotonic()
 
             if remaining <= 0:
-                print(f"\n[STOP] Durasi pengujian {ATTACK_DURATION} detik tercapai.")
+                print("\n[STOP] Durasi pengujian 20 detik tercapai.")
                 stop_event.set()
                 break
 

@@ -19,7 +19,7 @@ TIDAK DIUBAH:
 [UPDATE] latency_ms -> rtt_ms (Round-Trip Time)
 """
 
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, send_from_directory
 import pandas as pd
 import numpy as np
 import os, time, queue, threading, csv, logging, atexit
@@ -27,61 +27,29 @@ import ipaddress
 import secrets
 from datetime import datetime
 from datetime import timezone
+import sys
+sys.path.insert(0, "/opt/garda-iot")
+from garda_observability import GardaObservability, read_events, read_telemetry, cases_snapshot, firewall_snapshot, health_snapshot, operator_audit_snapshot, summary_snapshot, save_manager_health_report
+GARDA = GardaObservability()
 from collections import deque
 import joblib
 import warnings
 import subprocess
 from datetime import datetime
 
-
-# ─── KONFIGURASI LINGKUNGAN ──────────────────────────────
-# Alamat perangkat dan lokasi token TIDAK ditulis di source code.
-# Nilai dibaca dari environment variable atau dari file KEY=VALUE
-# (default /etc/garda-iot/garda.env, lihat deploy/garda.env.example).
-GARDA_ENV_FILE = os.environ.get("GARDA_ENV_FILE", "/etc/garda-iot/garda.env")
-
-
-def _load_env_file(path):
-    values = {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                values[key.strip()] = value.strip().strip('"').strip("'")
-    except FileNotFoundError:
-        pass
-    return values
-
-
-_GARDA_CFG = _load_env_file(GARDA_ENV_FILE)
-
-
-def cfg(key, default=None):
-    """Ambil konfigurasi: environment variable > file garda.env > default."""
-    value = os.environ.get(key, _GARDA_CFG.get(key, default))
-    if value is None or str(value).strip() == "":
-        raise SystemExit(
-            f"[CONFIG] {key} belum diatur. Salin deploy/garda.env.example ke "
-            f"{GARDA_ENV_FILE} lalu isi nilainya."
-        )
-    return str(value).strip()
-
-
-def write_ids_alert(final_status, src_ip, rtt_ms, cpu_load, device_id):
-    """Tulis alert ke log file yang dimonitor Wazuh Agent."""
+def write_ids_alert(final_status, src_ip, rtt_ms, cpu_load, device_id, case_id=None):
+    """Tulis alert kompatibel Wazuh dengan identitas insiden persisten."""
     timestamp = datetime.now().astimezone().strftime('%Y-%m-%dT%H:%M:%S')
     log_line = (
         f"{timestamp} {final_status} "
         f"src_ip={src_ip} "
         f"rtt_ms={rtt_ms} "
         f"cpu_load={cpu_load} "
-        f"device={device_id}\n"
+        f"device={device_id} "
+        f"case_id={case_id or 'unknown'}\n"
     )
     try:
-        with open("/var/log/ids_alerts.log", "a") as f:
+        with open("/var/log/ids_alerts.log", "a", encoding="utf-8") as f:
             f.write(log_line)
     except Exception as e:
         print(f"[LOG ERROR] {e}")
@@ -107,24 +75,15 @@ CSV_FILE      = "dataset_realtime_log.csv"
 PORT          = 5000
 
 # Registrasi sumber untuk pengujian lab satu klien.
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-MODEL_DIR = cfg("GARDA_MODEL_DIR", os.path.join(BASE_DIR, "models"))
-
-IDS_TEST_TOKEN_PATH = cfg(
-    "GARDA_IDS_TOKEN_PATH",
-    os.path.join(BASE_DIR, ".ids_test_token")
+IDS_TEST_TOKEN_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)),
+    ".ids_test_token"
 )
-
-# Alamat perangkat lab (diisi di garda.env)
-ESP32_IP = cfg("GARDA_ESP32_IP")
-PI_IP = cfg("GARDA_PI_IP")
-WAZUH_MANAGER_IP = cfg("GARDA_WAZUH_IP")
-LAB_ATTACKER_IP = cfg("GARDA_ATTACKER_IP", "10.200.0.2")
 IDS_TEST_TTL_SECONDS = 180.0
 IDS_TEST_PROTECTED_IPS = frozenset({
-    ESP32_IP,          # ESP32
-    PI_IP,             # Raspberry Pi IDS
-    WAZUH_MANAGER_IP,  # Wazuh Server
+    "192.168.1.76",  # ESP32
+    "192.168.1.19",  # Raspberry Pi IDS
+    "192.168.1.78",   # Wazuh Server
 })
 ids_test_state_lock = threading.Lock()
 ids_test_source_ip = None
@@ -195,9 +154,9 @@ print(f"\n{CY}{'='*60}{R}")
 print(f"{BO}  MEMUAT MODEL MACHINE LEARNING...{R}")
 print(f"{CY}{'='*60}{R}")
 try:
-    model_rf  = joblib.load(os.path.join(MODEL_DIR, "model_rf.pkl"))
-    model_xgb = joblib.load(os.path.join(MODEL_DIR, "model_xgb.pkl"))
-    encoder   = joblib.load(os.path.join(MODEL_DIR, "label_encoder.pkl"))
+    model_rf  = joblib.load("model_rf.pkl")
+    model_xgb = joblib.load("model_xgb.pkl")
+    encoder   = joblib.load("label_encoder.pkl")
     ML_READY  = True
     print(f"  {GR}✅ Random Forest : Siap!{R}")
     print(f"  {GR}✅ XGBoost       : Siap!{R}")
@@ -300,8 +259,8 @@ IPS_ENABLED = True
 IPS_NFT_TABLE = "ids_ips_auto"
 IPS_NFT_SET = "blocked_attackers"
 
-IPS_ATTACKER_IP = LAB_ATTACKER_IP
-IPS_PROTECTED_IP = ESP32_IP
+IPS_ATTACKER_IP = "10.200.0.2"
+IPS_PROTECTED_IP = "192.168.1.76"
 
 IPS_BLOCK_SECONDS = 60
 IPS_COOLDOWN_SECONDS = 300
@@ -861,7 +820,7 @@ def register_test_client():
     except ValueError:
         return jsonify({"ok": False, "error": "invalid source IP"}), 400
 
-    if source != ipaddress.ip_address(LAB_ATTACKER_IP):
+    if source != ipaddress.ip_address("10.200.0.2"):
         return jsonify({"ok": False, "error": "outside lab subnet"}), 403
 
     source_ip = str(source)
@@ -931,11 +890,9 @@ def terima_data():
 
     src_ip = "unknown"
 
-    # Tulis ke log IDS jika ada perubahan state penting
+    # Tentukan source IP hanya dari klien uji yang terdaftar.
     if final_st in ("CONFIRMED DOS ATTACK", "DOS ATTACK IN PROGRESS",
                     "RECOVERY MONITORING", "UNDER MONITORING"):
-        # Gunakan IP klien penguji yang diregistrasikan secara sah.
-        # Tanpa registrasi aktif, jangan salah menganggap ESP32 sebagai penyerang.
         with ids_test_state_lock:
             registered_ip = ids_test_source_ip
             registered_at = ids_test_registered_at
@@ -945,19 +902,55 @@ def terima_data():
             and time.monotonic() - registered_at <= IDS_TEST_TTL_SECONDS
         ):
             src_ip = registered_ip
-        else:
-            src_ip = "unknown"
 
+    with ids_lock:
+        obs_attack_counter = IDS_ATTACK_COUNTER
+        obs_recovery_counter = IDS_RECOVERY_COUNTER
+
+    case_id = GARDA.observe_state(
+        final_status=final_st,
+        src_ip=src_ip,
+        device_id=str(device_id),
+        rtt_ms=rtt_ms,
+        interval_ms=interval_ms,
+        jitter_ms=jitter_ms,
+        packet_rate=packet_rate,
+        rf_prediction=pred_rf,
+        xgb_prediction=pred_xgb,
+        attack_counter=obs_attack_counter,
+        recovery_counter=obs_recovery_counter,
+    )
+
+    # Pertahankan log lama agar integrasi Wazuh tetap berjalan; tambahkan case_id.
+    if final_st in ("CONFIRMED DOS ATTACK", "DOS ATTACK IN PROGRESS",
+                    "RECOVERY MONITORING", "UNDER MONITORING"):
         write_ids_alert(
             final_st.replace(" ", "_"),
             src_ip,
             rtt_ms,
             round(esp32_cpu_load, 1),
-            device_id
+            device_id,
+            case_id=case_id,
         )
 
     # Evaluasi counter IPS berdasarkan state IDS terakhir.
     ips_process_state(final_st, src_ip)
+    with ips_counter_lock:
+        obs_ips_counter = IPS_ATTACK_COUNTER
+    with ips_lock:
+        obs_ips_action = ips_last_action
+    obs_block_status = ips_get_block_status()
+    obs_cooldown_status = ips_get_set_status("cooldown_guard")
+    GARDA.observe_ips_action(
+        case_id=case_id,
+        ips_counter=obs_ips_counter,
+        action=obs_ips_action,
+        block_status=obs_block_status,
+        cooldown_status=obs_cooldown_status,
+        block_seconds=IPS_BLOCK_SECONDS,
+        src_ip=src_ip,
+        target_ip=IPS_PROTECTED_IP,
+    )
 
     with _counters_lock:
         _counters["total"] += 1
@@ -1014,6 +1007,14 @@ def terima_data():
         "timeout_rate"       : round(timeout_rate,       1),
         "network_health"     : round(network_health,     1),
     }
+    GARDA.write_telemetry(
+        row, case_id, src_ip,
+        ips_counter=obs_ips_counter,
+        ips_threshold=IPS_ATTACK_THRESHOLD,
+        ids_threshold=ATTACK_CONFIRM_THRESHOLD,
+        recovery_threshold=RECOVERY_NORMAL_THRESHOLD,
+    )
+
     try:
         write_queue.put_nowait(row)
     except queue.Full:
@@ -1232,6 +1233,99 @@ def status():
         "ips_last_action": ips_last_action,
         "csv_file"         : CSV_FILE,
     }), 200
+
+# ─── GARDA OBSERVABILITY READ-ONLY API ────────────────────
+def _garda_api_private_only():
+    try:
+        client_ip = ipaddress.ip_address(request.remote_addr or "")
+        return client_ip.is_private or client_ip.is_loopback
+    except ValueError:
+        return False
+
+
+@app.route("/garda/dashboard", methods=["GET"])
+def garda_dashboard():
+    if not _garda_api_private_only():
+        return jsonify({"error": "private network only"}), 403
+    return send_from_directory("/opt/garda-iot", "dashboard.html")
+
+
+@app.route("/garda/api/manager-health", methods=["POST"])
+def garda_api_manager_health():
+    if request.remote_addr != "192.168.1.78":
+        return jsonify({"error": "manager source IP not allowed"}), 403
+    try:
+        with open("/etc/garda-iot/manager-health.token", "r", encoding="utf-8") as f:
+            expected_token = f.read().strip()
+    except OSError:
+        expected_token = ""
+    supplied_token = request.headers.get("X-GARDA-Health-Token", "")
+    if not expected_token or not secrets.compare_digest(supplied_token, expected_token):
+        return jsonify({"error": "unauthorized"}), 401
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "invalid JSON"}), 400
+    save_manager_health_report(payload, request.remote_addr)
+    return jsonify({"ok": True}), 200
+
+
+@app.route("/garda/api/summary", methods=["GET"])
+def garda_api_summary():
+    if not _garda_api_private_only():
+        return jsonify({"error": "private network only"}), 403
+    return jsonify(summary_snapshot()), 200
+
+
+@app.route("/garda/api/status", methods=["GET"])
+def garda_api_status():
+    if not _garda_api_private_only():
+        return jsonify({"error": "private network only"}), 403
+    return jsonify({"server": "running", "observability": GARDA.status(), "health": health_snapshot()}), 200
+
+
+@app.route("/garda/api/cases", methods=["GET"])
+def garda_api_cases():
+    if not _garda_api_private_only():
+        return jsonify({"error": "private network only"}), 403
+    return jsonify({"cases": cases_snapshot(int(request.args.get("limit", 200)))}), 200
+
+
+@app.route("/garda/api/events", methods=["GET"])
+def garda_api_events():
+    if not _garda_api_private_only():
+        return jsonify({"error": "private network only"}), 403
+    return jsonify({"events": read_events(request.args.get("case_id"), request.args.get("limit", 500))}), 200
+
+
+@app.route("/garda/api/telemetry", methods=["GET"])
+def garda_api_telemetry():
+    if not _garda_api_private_only():
+        return jsonify({"error": "private network only"}), 403
+    return jsonify({"telemetry": read_telemetry(request.args.get("case_id"), request.args.get("limit", 1000))}), 200
+
+
+@app.route("/garda/api/audit", methods=["GET"])
+def garda_api_audit():
+    if not _garda_api_private_only():
+        return jsonify({"error": "private network only"}), 403
+    case_id = request.args.get("case_id", "").strip()
+    if not case_id:
+        return jsonify({"error": "case_id is required"}), 400
+    return jsonify(operator_audit_snapshot(case_id)), 200
+
+
+@app.route("/garda/api/firewall", methods=["GET"])
+def garda_api_firewall():
+    if not _garda_api_private_only():
+        return jsonify({"error": "private network only"}), 403
+    return jsonify(firewall_snapshot(
+        attacker_ip=IPS_ATTACKER_IP,
+        target_ip=IPS_PROTECTED_IP,
+        table=IPS_NFT_TABLE,
+        block_set=IPS_NFT_SET,
+        cooldown_set="cooldown_guard",
+    )), 200
+
 
 # ─── MAIN ────────────────────────────────────────────────
 if __name__ == "__main__":

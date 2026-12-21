@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import sys
+sys.path.insert(0, "/opt/garda-iot")
+from garda_observability import record_external_log
 
 import hashlib
 import ipaddress
@@ -42,18 +45,13 @@ CHAT_ID = CONFIG["TELEGRAM_CHAT_ID"]
 
 
 def log(message):
-    timestamp = datetime.now().strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
-
-    with open(
-        "/var/log/ids_active_response.log",
-        "a",
-        encoding="utf-8"
-    ) as f:
-        f.write(
-            f"[{timestamp}] {message}\n"
-        )
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open("/var/log/ids_active_response.log", "a", encoding="utf-8") as f:
+        f.write(f"[{timestamp}] {message}\n")
+    try:
+        record_external_log("active_response", str(message))
+    except Exception:
+        pass
 
 
 def validate_ip(ip):
@@ -73,20 +71,15 @@ def validate_ip(ip):
 
 
 def make_case_id(alert):
+    data = alert.get("data", {}) or {}
+    # Use the edge-generated case ID when present; retain legacy hash as fallback.
+    persistent_case_id = data.get("case_id")
+    if persistent_case_id:
+        return str(persistent_case_id)[:128]
+
     alert_id = alert.get("id", "")
-
-    data = alert.get("data", {})
-
-    src_ip = (
-        data.get("src_ip")
-        or data.get("srcip")
-        or ""
-    )
-
-    raw = f"{alert_id}:{src_ip}".encode(
-        "utf-8"
-    )
-
+    src_ip = data.get("src_ip") or data.get("srcip") or ""
+    raw = f"{alert_id}:{src_ip}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:12]
 
 

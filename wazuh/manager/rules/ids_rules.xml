@@ -1,10 +1,125 @@
-<group name="ids_stateful,iotdos,">
+<group name="ids_stateful,iotdos,garda_iot,">
 
+  <!-- Existing text/syslog alert. Keep its ID for Active Response compatibility. -->
   <rule id="100100" level="12">
     <decoded_as>ids_stateful_parent</decoded_as>
     <match>CONFIRMED_DOS_ATTACK</match>
-    <description>IoT IDS: Confirmed DoS attack detected from $(srcip) against $(device).</description>
+    <description>GARDA-IoT: Confirmed DoS from $(srcip) against $(device), case $(case_id).</description>
     <group>dos,attack,ids_alert,</group>
+  </rule>
+
+  <!-- Structured JSON security/action events. Telemetry samples are deliberately not alerts. -->
+  <rule id="100101" level="5">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^ANOMALY_DETECTED$</field>
+    <description>GARDA-IoT: Anomaly detected for case $(case_id).</description>
+    <group>garda_anomaly,</group>
+  </rule>
+
+  <rule id="100102" level="12">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^DOS_CONFIRMED$</field>
+    <description>GARDA-IoT: DoS confirmed from $(src_ip), case $(case_id).</description>
+    <group>dos,attack,garda_confirmed,</group>
+  </rule>
+
+  <rule id="100103" level="10">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^AUTO_BLOCK$</field>
+    <description>GARDA-IoT: nftables auto-block succeeded for $(src_ip), case $(case_id).</description>
+    <group>garda_firewall,</group>
+  </rule>
+
+  <rule id="100104" level="12">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^AUTO_BLOCK_FAILED$</field>
+    <description>GARDA-IoT: nftables auto-block failed for $(src_ip), case $(case_id).</description>
+    <group>garda_firewall,garda_failure,</group>
+  </rule>
+
+  <rule id="100105" level="5">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^TELEGRAM_ALERT_SENT$</field>
+    <description>GARDA-IoT: Telegram alert sent for case $(case_id).</description>
+    <group>garda_notification,</group>
+  </rule>
+
+  <rule id="100106" level="8">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^TELEGRAM_ALERT_FAILED$</field>
+    <description>GARDA-IoT: Telegram alert delivery failed for case $(case_id).</description>
+    <group>garda_notification,garda_failure,</group>
+  </rule>
+
+  <rule id="100107" level="5">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^IGNORE_APPLIED$</field>
+    <description>GARDA-IoT: Operator IGNORE successfully applied for case $(case_id).</description>
+    <group>garda_operator_action,</group>
+  </rule>
+
+  <rule id="100108" level="8">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^IGNORE_FAILED$</field>
+    <description>GARDA-IoT: Operator IGNORE request failed for case $(case_id).</description>
+    <group>garda_operator_action,garda_failure,</group>
+  </rule>
+
+  <rule id="100109" level="4">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^EXPIRED_NO_ACTION$</field>
+    <description>GARDA-IoT: Operator decision window expired without a recorded callback for case $(case_id).</description>
+    <group>garda_operator_action,</group>
+  </rule>
+
+  <rule id="100110" level="5">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^UNBLOCK_APPLIED$</field>
+    <description>GARDA-IoT: Firewall unblock applied for case $(case_id).</description>
+    <group>garda_firewall,garda_operator_action,</group>
+  </rule>
+
+  <rule id="100111" level="4">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^BLOCK_EXPIRED$</field>
+    <description>GARDA-IoT: nftables block timeout elapsed for case $(case_id).</description>
+    <group>garda_firewall,</group>
+  </rule>
+
+  <rule id="100112" level="3">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^RECOVERY_COMPLETE$</field>
+    <description>GARDA-IoT: IDS recovery completed for case $(case_id).</description>
+    <group>garda_recovery,</group>
+  </rule>
+
+
+  <rule id="100113" level="5">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^IGNORE_REQUEST$</field>
+    <description>GARDA-IoT: Operator requested IGNORE for case $(case_id).</description>
+    <group>garda_operator_action,</group>
+  </rule>
+
+  <rule id="100114" level="6">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^BLOCK_NO_LONGER_ACTIVE$</field>
+    <description>GARDA-IoT: nftables block is no longer active; cause is not proven, case $(case_id).</description>
+    <group>garda_firewall,</group>
+  </rule>
+
+  <rule id="100115" level="8">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^CASE_INTERRUPTED_BY_RESTART$</field>
+    <description>GARDA-IoT: Case $(case_id) was interrupted by server restart before recovery was recorded.</description>
+    <group>garda_system,garda_failure,</group>
+  </rule>
+
+  <rule id="100116" level="4">
+    <decoded_as>json</decoded_as>
+    <field name="event_name">^TELEGRAM_POLL_ERROR$</field>
+    <description>GARDA-IoT: Telegram controller polling error.</description>
+    <group>garda_notification,garda_failure,</group>
   </rule>
 
 </group>

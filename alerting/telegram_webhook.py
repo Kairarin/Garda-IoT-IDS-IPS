@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import sys
+sys.path.insert(0, "/opt/garda-iot")
+from garda_observability import record_external_log
 
 import json
 import os
@@ -50,16 +53,13 @@ API_URL = (
 
 
 def log(message):
-    timestamp = datetime.now().strftime(
-        "%Y-%m-%d %H:%M:%S"
-    )
-
-    with open(
-        "/var/log/ids_telegram_controller.log",
-        "a",
-        encoding="utf-8"
-    ) as f:
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open("/var/log/ids_telegram_controller.log", "a", encoding="utf-8") as f:
         f.write(f"[{timestamp}] {message}\n")
+    try:
+        record_external_log("telegram_controller", str(message))
+    except Exception:
+        pass
 
 
 def telegram_api(method, params):
@@ -198,7 +198,7 @@ def acknowledge_callback(callback_id, text):
 
 
 def request_ids_ignore(src_ip, case_id):
-    token_path = CONFIG.get("IDS_TEST_TOKEN_PATH", "/etc/garda-iot/ids_test_token")
+    token_path = "/home/zidan/ids_server/.ids_test_token"
 
     with open(token_path, "r", encoding="utf-8") as f:
         token = f.read().strip()
@@ -301,6 +301,9 @@ def process_callback(update):
         log(f"BLOCK_DISABLED case={case_id} ip={ip}")
         return
 
+    # Catat klik operator sebelum mengirim permintaan ke server IDS.
+    log(f"IGNORE_REQUEST case={case_id} ip={ip}")
+
     # Jangan tandai case sebagai IGNORED sebelum server IDS
     # mengonfirmasi bahwa IGNORE benar-benar diterapkan.
     try:
@@ -371,9 +374,9 @@ def process_pending_cases():
                     "⏰ ALERT IDS — WAKTU RESPONS BERAKHIR\n\n"
                     f"Device    : {case.get('device_id', 'unknown')}\n"
                     f"Source IP : {case.get('src_ip', 'unknown')}\n\n"
-                    "Tidak ada respons operator.\n"
-                    "Tidak ada pemblokiran otomatis.\n"
-                    "Tidak ada perubahan firewall."
+                    "Decision window berakhir tanpa callback operator.\n"
+                    "Status pemblokiran tidak disimpulkan dari timeout.\n"
+                    "Periksa kondisi IPS dan nftables aktual."
                 )
             )
 

@@ -2,7 +2,15 @@
     <prematch>CONFIRMED_DOS_ATTACK|UNDER_MONITORING|AUTO_BLOCK|MANUAL_BLOCK|RECOVERY_MONITORING</prematch>
 </decoder>
 
-<decoder name="ids_stateful_fields">
+<!-- New log format includes case_id after the legacy fields. -->
+<decoder name="ids_stateful_case_fields">
+    <parent>ids_stateful_parent</parent>
+    <regex>src_ip=(\S+) rtt_ms=(\S+) cpu_load=(\S+) device=(\S+) case_id=(\S+)</regex>
+    <order>srcip,rtt_ms,cpu_load,device,case_id</order>
+</decoder>
+
+<!-- Backward compatibility for existing legacy ids_alerts.log lines. -->
+<decoder name="ids_stateful_legacy_fields">
     <parent>ids_stateful_parent</parent>
     <regex>src_ip=(\S+) rtt_ms=(\S+) cpu_load=(\S+) device=(\S+)</regex>
     <order>srcip,rtt_ms,cpu_load,device</order>

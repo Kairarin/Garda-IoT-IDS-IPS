@@ -41,6 +41,8 @@ h1{margin:7px 0 3px;font-size:22px;font-weight:650;letter-spacing:-.01em}
 .tpl .go{font:500 11px/1 var(--mono);color:var(--dim);margin-top:10px;display:flex;justify-content:space-between}
 .tpl:hover .go{color:var(--ice)}
 .tpl.busy{pointer-events:none;opacity:.55}
+.tpl.sel{border-color:var(--ice);background:#0f1c2a}
+.tpl.sel .go{color:var(--ice)}
 .layout{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:18px;align-items:start}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:8px}
 .step{padding:16px 18px;border-top:1px solid var(--line)}
@@ -215,11 +217,11 @@ const FMT = [["csv","CSV"],["jsonl","JSONL"],["html","Laporan"]];
 const TEL = [["raw","Mentah"],["10s","Per 10 detik"],["60s","Per menit"]];
 const SECURITY = ["insiden","deteksi","notifikasi","operator"];
 const TEMPLATES = [
-  {code:"SHIFT · 8J", t:"Laporan shift", d:"8 jam terakhir. Laporan, insiden, notifikasi, aksi operator.", set:{preset:"8h",split:"none",cats:SECURITY,fmts:["csv","html"],tel:"60s"}},
-  {code:"HARIAN · 24J", t:"Laporan harian", d:"24 jam terakhir. Semua event, telemetri per menit.", set:{preset:"24h",split:"none",cats:["insiden","deteksi","notifikasi","operator","eksperimen","sistem","telemetri"],fmts:["csv","html"],tel:"60s"}},
-  {code:"MINGGUAN · 7H", t:"Laporan mingguan", d:"7 hari, dipecah per hari. Laporan tiap hari + ringkasan.", set:{preset:"7d",split:"24h",cats:["insiden","deteksi","notifikasi","operator","eksperimen","telemetri"],fmts:["csv","html"],tel:"60s"}},
-  {code:"BULANAN · 30H", t:"Laporan bulanan", d:"30 hari, dipecah per minggu. Untuk arsip dan manajemen.", set:{preset:"30d",split:"7d",cats:SECURITY.concat(["eksperimen"]),fmts:["csv","html"],tel:"60s"}},
-  {code:"PAPER · DATA", t:"Paket data riset", d:"24 jam, telemetri mentah + dataset ML + JSONL asli.", set:{preset:"24h",split:"none",cats:["insiden","deteksi","eksperimen","telemetri","dataset"],fmts:["csv","jsonl","html"],tel:"raw"}},
+  {id:"shift",code:"SHIFT · 8J", t:"Laporan shift", d:"8 jam terakhir. Laporan, insiden, notifikasi, aksi operator.", set:{preset:"8h",split:"none",cats:SECURITY,fmts:["csv","html"],tel:"60s"}},
+  {id:"harian",code:"HARIAN · 24J", t:"Laporan harian", d:"24 jam terakhir. Semua event, telemetri per menit.", set:{preset:"24h",split:"none",cats:["insiden","deteksi","notifikasi","operator","eksperimen","sistem","telemetri"],fmts:["csv","html"],tel:"60s"}},
+  {id:"mingguan",code:"MINGGUAN · 7H", t:"Laporan mingguan", d:"7 hari, dipecah per hari. Laporan tiap hari + ringkasan.", set:{preset:"7d",split:"24h",cats:["insiden","deteksi","notifikasi","operator","eksperimen","telemetri"],fmts:["csv","html"],tel:"60s"}},
+  {id:"bulanan",code:"BULANAN · 30H", t:"Laporan bulanan", d:"30 hari, dipecah per minggu. Untuk arsip dan manajemen.", set:{preset:"30d",split:"7d",cats:SECURITY.concat(["eksperimen"]),fmts:["csv","html"],tel:"60s"}},
+  {id:"riset",code:"PAPER · DATA", t:"Paket data riset", d:"24 jam, telemetri mentah + dataset ML + JSONL asli.", set:{preset:"24h",split:"none",cats:["insiden","deteksi","eksperimen","telemetri","dataset"],fmts:["csv","jsonl","html"],tel:"raw"}},
 ];
 
 function el(tag, attrs, ...kids){
@@ -401,7 +403,7 @@ function applyTemplate(t){
 function buildTemplates(){
   const box=$("templates"); box.replaceChildren();
   for(const t of TEMPLATES){
-    const b=el("button",{type:"button",class:"tpl"}, el("span",{class:"code",text:t.code}), el("span",{class:"t",text:t.t}), el("span",{class:"d",text:t.d}),
+    const b=el("button",{type:"button",class:"tpl","data-tpl":t.id}, el("span",{class:"code",text:t.code}), el("span",{class:"t",text:t.t}), el("span",{class:"d",text:t.d}),
       el("span",{class:"go"}, el("span",{text:"Unduh ZIP"}), el("span",{text:"↓"})));
     b.addEventListener("click", async ()=>{ applyTemplate(t); await loadPreview(); download(t.t); });
     box.append(b);
@@ -419,7 +421,14 @@ async function init(){
   $("srcSize").replaceChildren(document.createTextNode(fmtBytes(s.events.bytes+s.telemetri.bytes+s.dataset.bytes)), el("small",{text:`ruang kosong ${fmtBytes(state.info.ruang_tmp_bytes)}`}));
   const tick=()=>{ const u=Date.now()/1000-state.clockSkew; const t=piLocal(u); $("srcNow").replaceChildren(document.createTextNode(t.slice(11)+":"+pad(Math.floor(u)%60)), el("small",{text:t.slice(0,10)+" "+state.info.zona})); };
   tick(); setInterval(tick,1000);
-  buildTemplates(); renderHist(); render(); loadPreview();
+  buildTemplates(); renderHist();
+  // Dibuka dari tombol di Wazuh: ?tpl=shift|harian|mingguan|bulanan|riset -> pilihan sudah terisi.
+  const want = new URLSearchParams(location.search).get("tpl");
+  const pre = TEMPLATES.find(t=>t.id===want);
+  if (pre){ applyTemplate(pre); const card=document.querySelector(`[data-tpl="${pre.id}"]`); if(card) card.classList.add("sel");
+  }
+  else render();
+  loadPreview().then(()=>{ if(pre){ setStatus(`Template "${pre.t}" dipilih dari Wazuh. Tekan Unduh.`); $("dlBtn").focus(); } });
   $("dlBtn").addEventListener("click",()=>download());
   $("fromIn").addEventListener("change",schedulePreview); $("toIn").addEventListener("change",schedulePreview);
   $("catAll").addEventListener("click",()=>{ state.cats=new Set(state.info.kategori.map(c=>c.id)); render(); });

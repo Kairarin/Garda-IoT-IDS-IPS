@@ -1282,6 +1282,114 @@ def spec_threat():
     return s
 
 
+
+# ======================================================================
+# 8) Laporan & Log: tombol masuk (bar di atas dashboard v3 + panel besar)
+# ======================================================================
+PI_REPORTS_URL = os.environ.get("GARDA_PI_REPORTS_URL", "http://100.67.145.12:5080/")
+DISCOVER = "/app/data-explorer/discover#/view/"
+REPORTS_DASH = "/app/dashboards#/view/garda-reports-dashboard"
+REPORTING = "/app/reports-dashboards#/"
+
+
+def _buttons(name, items, x0, y, h, gap, w_expr, primary_first=True, sub=True, cols=None, arrow="↓"):
+    """Deretan tombol ber-link. items: (label, sub, href). Lebar dibagi rata."""
+    n = cols or len(items)
+    vals = [{"i": i, "c": i % n, "r": i // n, "label": a, "sub": b, "href": c} for i, (a, b, c) in enumerate(items)]
+    bw = "((%s) - %d * %s) / %d" % (w_expr, n - 1, gap, n)
+    bx = "%s + datum.c * (%s + %s)" % (x0, bw, gap)
+    by = "%s + datum.r * %s" % (y, h + gap)
+    prim = "datum.i == 0" if primary_first else "false"
+    fill = "%s ? '%s' : (hov == datum.i ? '#16243a' : '%s')" % (prim, ACC, CARD)
+    ink = "%s ? '#06131c' : '%s'" % (prim, INK)
+    ink2 = "%s ? '#0b2a40' : '%s'" % (prim, INK3)
+    btn = {"type": "rect", "name": name, "from": {"data": name + "_d"}, "encode": {"update": {
+        "x": {"signal": bx}, "y": {"signal": by}, "width": {"signal": bw}, "height": v(h),
+        "fill": {"signal": fill}, "stroke": {"signal": "%s ? '%s' : (hov == datum.i ? '%s' : '%s')" % (prim, ACC, ACC2, LINE)},
+        "strokeWidth": v(1), "cornerRadius": v(6), "cursor": v("pointer"),
+        "href": {"field": "href"}, "tooltip": {"signal": "datum.label + ' → ' + datum.href"}}}}
+    ty = "%s + %s" % (by, h / 2 - 2 if not sub else h / 2 - 5)
+    lab = {"type": "text", "from": {"data": name + "_d"}, "interactive": False, "encode": {"update": {
+        "x": {"signal": bx + " + 12"}, "y": {"signal": ty}, "baseline": v("middle"), "text": {"field": "label"},
+        "fontSize": v(12.5), "fontWeight": v(650), "fill": {"signal": ink}, "font": v(SANS),
+        "limit": {"signal": bw + " - 30"}}}}
+    arrow = {"type": "text", "from": {"data": name + "_d"}, "interactive": False, "encode": {"update": {
+        "x": {"signal": bx + " + " + bw + " - 12"}, "y": {"signal": ty}, "align": v("right"), "baseline": v("middle"),
+        "text": v(arrow), "fontSize": v(13), "fill": {"signal": ink}, "font": v(MONO)}}}
+    marks = [btn, lab, arrow]
+    if sub:
+        marks.append({"type": "text", "from": {"data": name + "_d"}, "interactive": False, "encode": {"update": {
+            "x": {"signal": bx + " + 12"}, "y": {"signal": "%s + %s" % (by, h / 2 + 10)}, "baseline": v("middle"), "text": {"field": "sub"},
+            "fontSize": v(10.5), "fill": {"signal": ink2}, "font": v(MONO), "limit": {"signal": bw + " - 20"}}}})
+    data = {"name": name + "_d", "values": vals}
+    sig = {"name": "hov", "value": -1, "on": [
+        {"events": "@%s:mouseover" % name, "update": "datum.i"},
+        {"events": "@%s:mouseout" % name, "update": "-1"}]}
+    return data, sig, marks
+
+
+PI_TEMPLATES = [
+    ("Buka halaman unduh", "semua pilihan · jam Pi", PI_REPORTS_URL),
+    ("Laporan shift", "8 jam · handover", PI_REPORTS_URL + "?tpl=shift"),
+    ("Laporan harian", "24 jam", PI_REPORTS_URL + "?tpl=harian"),
+    ("Laporan mingguan", "7 hari · per hari", PI_REPORTS_URL + "?tpl=mingguan"),
+    ("Laporan bulanan", "30 hari · per minggu", PI_REPORTS_URL + "?tpl=bulanan"),
+    ("Paket data riset", "telemetri mentah + dataset", PI_REPORTS_URL + "?tpl=riset"),
+]
+WAZUH_SEARCHES = [
+    ("Insiden & IPS", "CSV · Discover", DISCOVER + "garda-export-insiden"),
+    ("Deteksi IDS", "CSV · Discover", DISCOVER + "garda-export-deteksi"),
+    ("Notifikasi SOC", "CSV · Discover", DISCOVER + "garda-export-notifikasi"),
+    ("Aksi operator", "CSV · Discover", DISCOVER + "garda-export-operator"),
+    ("Eksperimen", "CSV · Discover", DISCOVER + "garda-export-eksperimen"),
+    ("Sistem", "CSV · Discover", DISCOVER + "garda-export-sistem"),
+    ("Telemetri", "maks 10.000 baris", DISCOVER + "garda-export-telemetri"),
+    ("Alert kritis", "level >= 10", DISCOVER + "garda-export-kritis"),
+]
+
+
+def spec_launchbar():
+    """Bar tipis di atas dashboard v3: pintu masuk ke Laporan & Log."""
+    s = base("GARDA-IoT · Laporan & Log (tombol)", padding={"left": 10, "right": 10, "top": 8, "bottom": 6})
+    items = [("Semua pilihan unduh", "", REPORTS_DASH), ("Shift 8 jam", "", PI_REPORTS_URL + "?tpl=shift"),
+             ("Harian", "", PI_REPORTS_URL + "?tpl=harian"), ("Mingguan", "", PI_REPORTS_URL + "?tpl=mingguan"),
+             ("Bulanan", "", PI_REPORTS_URL + "?tpl=bulanan")]
+    d, sig, marks = _buttons("lb", items, "lx", 4, 34, 8, "width - lx", sub=False)
+    s["signals"] = [{"name": "lx", "update": "width < 760 ? 0 : min(330, width * 0.3)"}, sig]
+    s["data"] = [d]
+    s["marks"] = [
+        T(0, 17, "width < 760 ? '' : 'LAPORAN & LOG'", 10, ACC, 700, font=MONO),
+        T(0, 34, "width < 760 ? '' : 'Unduh log & laporan SOC'", 11.5, INK2, 400,
+          limit="=lx - 14"),
+    ] + marks
+    return s
+
+
+def spec_launcher():
+    """Panel utama dashboard Laporan & Log."""
+    s = base("GARDA-IoT · Laporan & Log")
+    d1, sig1, m1 = _buttons("pi", PI_TEMPLATES, "0", 52, 50, 10, "width")
+    d2, sig2, m2 = _buttons("wz", WAZUH_SEARCHES + [("Laporan terjadwal", "Reporting · jadwal CSV", REPORTING)],
+                            "0", 168, 44, 8, "width", primary_first=False, cols=5, arrow="→")
+    sig2["name"] = "hov2"
+    for m in m2:
+        u = m["encode"]["update"]
+        for k in ("fill", "stroke"):
+            if k in u and "signal" in u[k]:
+                u[k]["signal"] = u[k]["signal"].replace("hov ==", "hov2 ==")
+    s["signals"] = [sig1, sig2]
+    s["data"] = [d1, d2]
+    s["marks"] = (header("Laporan & Log",
+                         "'periode SOC: 1·3·6 jam · shift 8·12 jam · harian · 7·14 hari · 30 hari'",
+                         "'Dari Raspberry Pi: CSV + JSONL + laporan HTML siap cetak, SHA256SUMS, waktu = jam Pi (lengkap, tanpa batas baris)'")
+                  + m1
+                  + [T(0, 140, "'DARI WAZUH'", 10, ACC, 700, font=MONO),
+                     T(84, 140, "'saved search per kategori → Discover → Reporting → Download CSV. Kolom pertama data.timestamp = jam Pi.'",
+                       10, INK3, 400, font=MONO, limit="=width - 84")]
+                  + m2)
+    return s
+
+
 # ======================================================================
 # saved objects
 # ======================================================================
@@ -1305,38 +1413,48 @@ def search(id_, title, query, columns):
         "migrationVersion": {"search": "7.9.3"}}
 
 
-def dashboard(panels):
+def dashboard(panels, id_="garda-soc-dashboard", title="GARDA-IoT · SOC near real-time",
+              desc="Status, telemetri, timeline insiden, statistik dan log GARDA-IoT (near real-time, refresh 5 s).",
+              time_from="now-15m", refresh=5000):
     pj, refs = [], []
     for i, (ptype, pid, x, y, w, h) in enumerate(panels, 1):
         pj.append({"version": "2.19.0", "gridData": {"x": x, "y": y, "w": w, "h": h, "i": str(i)}, "panelIndex": str(i),
-                   "embeddableConfig": {"hidePanelTitles": True}, "panelRefName": "panel_%d" % i})
+                   "embeddableConfig": {"hidePanelTitles": ptype == "visualization"}, "panelRefName": "panel_%d" % i})
         refs.append({"name": "panel_%d" % i, "type": ptype, "id": pid})
-    return {"id": "garda-soc-dashboard", "type": "dashboard", "attributes": {
-        "title": "GARDA-IoT · SOC near real-time",
-        "description": "Status, telemetri, timeline insiden, statistik dan log GARDA-IoT (near real-time, refresh 5 s).",
+    return {"id": id_, "type": "dashboard", "attributes": {
+        "title": title, "description": desc,
         "panelsJSON": json.dumps(pj), "optionsJSON": json.dumps({"useMargins": True, "hidePanelTitles": False}),
-        "version": 1, "hits": 0, "timeRestore": True, "timeTo": "now", "timeFrom": "now-15m",
-        "refreshInterval": {"pause": False, "value": 5000},
+        "version": 1, "hits": 0, "timeRestore": True, "timeTo": "now", "timeFrom": time_from,
+        "refreshInterval": {"pause": refresh == 0, "value": refresh},
         "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps({"query": {"query": "", "language": "kuery"}, "filter": []})}},
         "references": refs, "migrationVersion": {"dashboard": "7.9.3"}}
 
 
 LAYOUT = [  # (spec name, vis id, title, x, y, w, h)
-    ("status", "garda-vega-status", "GARDA · Status langsung", 0, 0, 48, 8),
-    ("telemetry", "garda-vega-telemetry", "GARDA · Telemetri near real-time", 0, 8, 48, 20),
-    ("timeline", "garda-vega-timeline", "GARDA · Timeline insiden", 0, 28, 30, 15),
-    ("counts", "garda-vega-counts", "GARDA · Statistik insiden", 30, 28, 18, 15),
-    ("threat", "garda-vega-threat", "GARDA · Analisis ancaman (XAI + MITRE ATT&CK)", 0, 43, 48, 11),
-    ("incidents", "garda-vega-incidents", "GARDA · Log insiden (tabel)", 0, 54, 48, 15),
-    ("rawtable", "garda-vega-rawtable", "GARDA · Telemetri mentah (tabel)", 0, 69, 48, 14),
+    ("launchbar", "garda-vega-launchbar", "GARDA · Laporan & Log (tombol)", 0, 0, 48, 3),
+    ("status", "garda-vega-status", "GARDA · Status langsung", 0, 3, 48, 8),
+    ("telemetry", "garda-vega-telemetry", "GARDA · Telemetri near real-time", 0, 11, 48, 20),
+    ("timeline", "garda-vega-timeline", "GARDA · Timeline insiden", 0, 31, 30, 15),
+    ("counts", "garda-vega-counts", "GARDA · Statistik insiden", 30, 31, 18, 15),
+    ("threat", "garda-vega-threat", "GARDA · Analisis ancaman (XAI + MITRE ATT&CK)", 0, 46, 48, 11),
+    ("incidents", "garda-vega-incidents", "GARDA · Log insiden (tabel)", 0, 57, 48, 15),
+    ("rawtable", "garda-vega-rawtable", "GARDA · Telemetri mentah (tabel)", 0, 72, 48, 14),
 ]
 INCIDENT_QUERY = ("rule.groups:garda_iot and data.event_name:* and not rule.id:100151 and "
                   "not data.event_name:(STATE_TRANSITION or ANOMALY_DETECTED or ANOMALY_CLEARED)")
 
 
+def export_searches():
+    """Saved search garda-export-* (sumber: ../reports/build_export_searches.py)."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "reports"))
+    import build_export_searches as bes
+    return [bes.obj(*x) for x in bes.SEARCHES]
+
+
 def build():
     specs = {"status": spec_status(), "telemetry": spec_telemetry(), "timeline": spec_timeline(),
-             "counts": spec_counts(), "threat": spec_threat(), "incidents": spec_incidents(), "rawtable": spec_rawtable()}
+             "counts": spec_counts(), "threat": spec_threat(), "incidents": spec_incidents(), "rawtable": spec_rawtable(),
+             "launchbar": spec_launchbar(), "launcher": spec_launcher()}
     specs = {k: rooted(v_) for k, v_ in specs.items()}
     objs = [vis(vid, title, specs[name]) for name, vid, title, *_ in LAYOUT]
     objs += [
@@ -1346,6 +1464,16 @@ def build():
                ["data.final_state", "data.interval_ms", "data.rtt_ms", "data.jitter_ms", "data.packet_rate_pps",
                 "data.rf_prediction", "data.xgb_prediction", "data.attack_counter", "data.ips_action", "data.src_ip"]),
         dashboard([("visualization", vid, x, y, w, h) for _, vid, _, x, y, w, h in LAYOUT]),
+        *export_searches(),
+        vis("garda-vega-launcher", "GARDA · Laporan & Log", specs["launcher"]),
+        dashboard([("visualization", "garda-vega-launcher", 0, 0, 48, 15),
+                   ("search", "garda-export-insiden", 0, 15, 48, 14),
+                   ("search", "garda-export-notifikasi", 0, 29, 24, 13),
+                   ("search", "garda-export-operator", 24, 29, 24, 13),
+                   ("search", "garda-export-kritis", 0, 42, 48, 13)],
+                  id_="garda-reports-dashboard", title="GARDA-IoT · Laporan & Log",
+                  desc="Unduh log dan laporan GARDA per kategori dan periode SOC (Pi + Wazuh).",
+                  time_from="now-24h", refresh=0),
     ]
     return specs, objs
 

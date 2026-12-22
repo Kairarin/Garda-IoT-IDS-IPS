@@ -58,7 +58,24 @@ sudo bash deploy/scripts/deploy_reports_pi.sh
 
 **Tes**: `python3 tests/test_reports.py edge-server`
 
-## 2. Wazuh: saved search per kategori + Reporting
+## 2. Wazuh: tombol Laporan & Log, saved search per kategori, Reporting
+
+Di atas dashboard **GARDA-IoT · SOC near real-time** ada bar tombol **Laporan & Log**
+(Semua pilihan unduh · Shift 8 jam · Harian · Mingguan · Bulanan). Tombol template membuka
+halaman unduh di Pi dengan pilihan sudah terisi (`?tpl=shift|harian|mingguan|bulanan|riset`).
+"Semua pilihan unduh" membuka dashboard baru **GARDA-IoT · Laporan & Log**: 6 tombol unduh dari Pi,
+9 tombol ke saved search Wazuh + Reporting, dan tabel insiden/notifikasi/operator/alert kritis.
+Tombol ke Pi hanya jalan di perangkat yang tersambung Tailscale.
+
+Pasang (backup + rollback otomatis, panel v3 lain tidak berubah):
+
+```bash
+python3 wazuh/dashboard-v3/build_v3.py
+cat wazuh/dashboard-v3/out3/garda_dashboard_v3.ndjson | ssh zidan@100.95.135.96 \
+    'sudo python3 ~/garda-dashboard-v3/deploy_remote.py'
+```
+
+Hanya saved search (tanpa tombol):
 
 ```bash
 python3 wazuh/reports/build_export_searches.py

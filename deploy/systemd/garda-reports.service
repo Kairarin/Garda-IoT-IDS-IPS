@@ -1,0 +1,44 @@
+# GARDA-IoT layanan Laporan & Log (port 5080), diisi oleh deploy/install_pi.sh
+# atau deploy/scripts/deploy_reports_pi.sh.
+# Hanya MEMBACA log di /var/log/garda-iot dan dataset CSV. Terpisah dari
+# garda-ids: memasang/merestart layanan ini tidak menyentuh deteksi.
+# Prioritas rendah (CPU dan disk) supaya pengunduhan besar tidak mengganggu
+# server IDS yang berjalan di Pi yang sama.
+[Unit]
+Description=GARDA-IoT Laporan & Log (unduhan SOC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=__USER__
+Group=__USER__
+WorkingDirectory=/opt/garda-iot
+Environment=GARDA_ENV_FILE=/etc/garda-iot/garda.env
+Environment=GARDA_LIVE_DIR=__LIVE_DIR__
+Environment=GARDA_REPORTS_TMP=/var/cache/garda-reports
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__PYTHON__ -u /opt/garda-iot/garda_reports.py
+Restart=on-failure
+RestartSec=5
+
+CacheDirectory=garda-reports
+CacheDirectoryMode=0700
+Nice=15
+CPUSchedulingPolicy=batch
+IOSchedulingClass=idle
+CPUQuota=60%
+MemoryMax=400M
+TasksMax=32
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

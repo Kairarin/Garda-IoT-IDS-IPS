@@ -1,0 +1,80 @@
+# Laporan & Log: unduh log GARDA per kategori dan periode
+
+Ada dua jalur. Keduanya hanya membaca data; deteksi dan blokir tidak terganggu.
+
+| | Layanan Laporan & Log di Pi (utama) | Wazuh Dashboard (pelengkap) |
+|---|---|---|
+| Alamat | `http://<IP Pi>:5080/` atau tombol **Laporan & Log** di dashboard Pi | `https://localhost:8443` / `https://100.95.135.96` |
+| Sumber | `/var/log/garda-iot/*.jsonl` (+ hasil rotasi) dan dataset CSV | indeks `wazuh-alerts-*` |
+| Jam | jam Raspberry Pi | jam VM Wazuh (pernah tertinggal saat laptop tidur) |
+| Batas | 93 hari per unduhan, 400 bagian | CSV Reporting maks. 10.000 baris |
+| Isi | CSV, JSONL asli, laporan HTML siap cetak, SHA256SUMS | CSV / XLSX dari saved search, PDF dashboard |
+| Butuh Wazuh menyala | tidak | ya |
+
+## 1. Layanan Laporan & Log di Pi
+
+**Periode** (mengikuti kebiasaan SOC): 1/3/6 jam (tinjauan insiden), shift 8/12 jam
+(serah terima), 24 jam (harian), 7/14 hari (mingguan), 30 hari (bulanan), atau kustom.
+
+**Pecah**: satu paket, per jam, per shift (00/08/16 WIB), per hari (00:00), per minggu (Senin).
+Setiap bagian punya foldernya sendiri dan `laporan.html`; ada juga
+`LAPORAN_SELURUH_PERIODE.html` dan `RINGKASAN_PER_BAGIAN.csv`.
+
+**Kategori**
+
+| Kategori | Isi |
+|---|---|
+| Insiden & respons IPS | DOS_CONFIRMED, AUTO_BLOCK, BLOCK_EXTENDED/EXPIRED, UNBLOCK, RECOVERY_COMPLETE |
+| Deteksi IDS | ANOMALY_DETECTED/CLEARED, DOS_CONFIRM_HELD, STATE_TRANSITION |
+| Notifikasi SOC | TELEGRAM_* |
+| Aksi operator | IGNORE_*, EXPIRED_NO_ACTION, OFFENDER_RESET |
+| Eksperimen | LABEL_CHANGED (ground truth dos_attack.py) |
+| Sistem | event lain |
+| Telemetri ESP32 | mentah, atau diringkas per 10 detik / per menit |
+| Dataset ML | baris `dataset_realtime_log.csv` apa adanya |
+
+**Template satu klik**: Laporan shift, Laporan harian, Laporan mingguan, Laporan bulanan,
+Paket data riset.
+
+**Isi laporan HTML**: KPI, waktu respons (anomali→konfirmasi, konfirmasi→Telegram/blokir/pulih,
+awal serangan uji→deteksi/blokir), daftar insiden, run uji, ketersediaan telemetri dan jeda,
+tingkat salah tebak ML per sampel, distribusi state, jumlah event, pemetaan MITRE ATT&CK/D3FEND,
+catatan metodologi. Cetak ke PDF dari browser (Ctrl+P).
+
+**Keamanan**: hanya dari jaringan privat/Tailscale (`GARDA_DASHBOARD_ALLOWED_NETS`), menolak
+permintaan lewat proxy/tunnel, satu ekspor dalam satu waktu, menolak bila disk Pi < 512 MB,
+CSV dinetralkan dari formula Excel. Service berjalan dengan prioritas CPU dan disk rendah.
+
+**Pasang** (tidak merestart garda-ids):
+
+```bash
+cd ~/Garda-IoT-IDS-IPS && git pull
+sudo bash deploy/scripts/deploy_reports_pi.sh
+# rollback: sudo bash /var/backups/garda-reports-pi-<waktu>/rollback.sh
+```
+
+`install_pi.sh` juga memasangnya untuk instalasi baru.
+
+**Tes**: `python3 tests/test_reports.py edge-server`
+
+## 2. Wazuh: saved search per kategori + Reporting
+
+```bash
+python3 wazuh/reports/build_export_searches.py
+cat wazuh/reports/garda_export_searches.ndjson | ssh zidan@100.95.135.96 \
+    'sudo python3 ~/garda-dashboard-v3/deploy_remote.py'
+```
+
+Ini menambah 8 saved search berawalan `GARDA · Ekspor ·` (insiden, deteksi, notifikasi,
+operator, eksperimen, sistem, telemetri, alert kritis). Id-nya `garda-export-*`, jadi dashboard
+v3 tidak tertimpa. `deploy_remote.py` membuat backup + `rollback.sh` lebih dulu.
+
+**Unduh sekali**: Discover → Open → pilih `GARDA · Ekspor · …` → atur waktu → menu
+**Reporting** di kanan atas → Download CSV (atau XLSX).
+
+**Terjadwal**: menu ☰ → Explore → **Reporting** → Create → Report source: *Saved search* →
+pilih saved search → Time range (mis. 24 jam terakhir) → File format CSV → Report trigger:
+*Schedule*, Recurring Daily 07:00 → Create. Hasilnya tersedia di halaman Reporting.
+
+Kolom pertama setiap saved search adalah `data.timestamp` (jam Pi). Gunakan kolom ini untuk
+analisis karena jam VM Wazuh bisa salah (malam 21–22 Des 2026).

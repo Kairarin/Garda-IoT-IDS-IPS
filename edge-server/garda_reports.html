@@ -1,0 +1,432 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GARDA · Laporan & Log</title>
+<style>
+:root{
+  color-scheme:dark;
+  --bg:#0a0d13;--panel:#0f141c;--panel2:#121925;--line:#1f2a3a;--line2:#2b3a50;
+  --text:#dbe4f0;--mut:#7d8ba1;--dim:#55627a;
+  --ice:#8fd3f4;--ice2:#4fb3e3;--iceInk:#06131c;
+  --ok:#4ade80;--warn:#facc15;--bad:#f87171;
+  --mono:"JetBrains Mono","Roboto Mono",Consolas,ui-monospace,monospace;
+  --sans:Inter,"Segoe UI",system-ui,-apple-system,sans-serif;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 var(--sans)}
+button,input{font:inherit;color:inherit}
+.wrap{max-width:1320px;margin:0 auto;padding:22px 24px 40px}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.top{display:flex;justify-content:space-between;align-items:flex-end;gap:18px;border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:20px}
+.eyebrow{font:600 10px/1 var(--mono);letter-spacing:.2em;color:var(--ice);text-transform:uppercase}
+h1{margin:7px 0 3px;font-size:22px;font-weight:650;letter-spacing:-.01em}
+.sub{color:var(--mut);font-size:12.5px}
+.src{display:grid;grid-template-columns:repeat(3,auto);gap:0;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.src div{padding:7px 12px;border-left:1px solid var(--line);min-width:140px}
+.src div:first-child{border-left:0}
+.src .k{font:600 9.5px/1 var(--mono);letter-spacing:.14em;color:var(--dim);text-transform:uppercase}
+.src .v{font:500 12px/1.4 var(--mono);margin-top:5px;white-space:nowrap}
+.src .v small{display:block;color:var(--mut);font-size:11px}
+.sect{font:600 10.5px/1 var(--mono);letter-spacing:.18em;color:var(--mut);text-transform:uppercase;margin:0 0 10px;display:flex;align-items:center;gap:10px}
+.sect::after{content:"";flex:1;height:1px;background:var(--line)}
+.templates{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin-bottom:26px}
+.tpl{position:relative;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px 14px 13px;cursor:pointer;transition:border-color .12s,background .12s;min-height:118px;display:flex;flex-direction:column}
+.tpl:hover{border-color:var(--ice2);background:var(--panel2)}
+.tpl:focus-visible{outline:2px solid var(--ice);outline-offset:2px}
+.tpl .code{font:600 10px/1 var(--mono);letter-spacing:.12em;color:var(--ice)}
+.tpl .t{font-size:15px;font-weight:620;margin:9px 0 4px}
+.tpl .d{color:var(--mut);font-size:12px;flex:1}
+.tpl .go{font:500 11px/1 var(--mono);color:var(--dim);margin-top:10px;display:flex;justify-content:space-between}
+.tpl:hover .go{color:var(--ice)}
+.tpl.busy{pointer-events:none;opacity:.55}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 360px;gap:18px;align-items:start}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:8px}
+.step{padding:16px 18px;border-top:1px solid var(--line)}
+.step:first-child{border-top:0}
+.stephead{display:flex;align-items:baseline;gap:10px;margin-bottom:11px}
+.num{font:600 11px/1 var(--mono);color:var(--iceInk);background:var(--ice);border-radius:3px;padding:3px 5px}
+.stepttl{font-weight:620;font-size:14px}
+.stephint{color:var(--mut);font-size:12px;margin-left:auto}
+.groups{display:flex;flex-wrap:wrap;gap:16px}
+.group .gl{font:500 10px/1 var(--mono);letter-spacing:.12em;color:var(--dim);text-transform:uppercase;margin-bottom:6px}
+.seg{display:inline-flex;border:1px solid var(--line2);border-radius:6px;overflow:hidden}
+.seg button{background:transparent;border:0;border-left:1px solid var(--line2);padding:8px 12px;cursor:pointer;font-size:13px;white-space:nowrap}
+.seg button:first-child{border-left:0}
+.seg button:hover{background:#16202e}
+.seg button[aria-pressed="true"]{background:var(--ice);color:var(--iceInk);font-weight:620}
+.custom{display:none;gap:10px;align-items:center;margin-top:12px;flex-wrap:wrap}
+.custom.on{display:flex}
+.custom label{font:500 11px/1 var(--mono);color:var(--mut)}
+.custom input{background:#0b1018;border:1px solid var(--line2);border-radius:6px;padding:7px 9px;color-scheme:dark;font-family:var(--mono);font-size:12.5px}
+.cats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+.cat{position:relative;text-align:left;background:#0c1119;border:1px solid var(--line2);border-radius:7px;padding:10px 11px 10px 34px;cursor:pointer;min-height:76px}
+.cat:hover{border-color:#3d5170}
+.cat .box{position:absolute;left:11px;top:12px;width:14px;height:14px;border:1px solid var(--line2);border-radius:3px}
+.cat[aria-pressed="true"]{border-color:var(--ice2);background:#0e1824}
+.cat[aria-pressed="true"] .box{background:var(--ice);border-color:var(--ice)}
+.cat[aria-pressed="true"] .box::after{content:"";position:absolute;left:4px;top:1px;width:4px;height:8px;border:solid var(--iceInk);border-width:0 2px 2px 0;transform:rotate(45deg)}
+.cat .n{font-weight:600;font-size:13px}
+.cat .d{color:var(--mut);font-size:11px;margin-top:3px;line-height:1.35}
+.cat .c{display:block;margin-top:7px;font:500 11px/1 var(--mono);color:var(--ice)}
+.cat .c:empty{display:none}
+.catbar{display:flex;gap:12px;margin-top:9px;font-size:12px}
+.link{background:none;border:0;color:var(--ice);cursor:pointer;padding:0;font-size:12px}
+.link:hover{text-decoration:underline}
+.fmtrow{display:flex;gap:20px;flex-wrap:wrap;align-items:flex-start}
+.note{color:var(--mut);font-size:12px;margin-top:9px}
+.note b{color:var(--text);font-weight:600}
+.side{position:sticky;top:16px}
+.sum{padding:16px 18px}
+.sum .ttl{font:600 10.5px/1 var(--mono);letter-spacing:.18em;color:var(--mut);text-transform:uppercase}
+.range{font:600 14px/1.5 var(--mono);margin:10px 0 2px;white-space:pre-line}
+.range small{white-space:normal}
+.range small{display:block;color:var(--mut);font-weight:400;font-size:11.5px}
+.kv{display:grid;grid-template-columns:1fr auto;gap:7px 10px;margin:14px 0 0;font-size:12.5px}
+.kv dt{color:var(--mut)}
+.kv dd{margin:0;text-align:right;font-family:var(--mono)}
+.dl{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;margin-top:16px;background:var(--ice);color:var(--iceInk);border:0;border-radius:7px;padding:13px 14px;font-weight:700;font-size:14.5px;cursor:pointer;letter-spacing:.01em}
+.dl:hover{background:#a6def7}
+.dl:disabled{background:#26384d;color:#7d8ba1;cursor:not-allowed}
+.dl svg{width:17px;height:17px}
+.prog{height:3px;background:var(--line);border-radius:2px;margin-top:12px;overflow:hidden;display:none}
+.prog.on{display:block}
+.prog i{display:block;height:100%;width:0;background:var(--ice);transition:width .2s}
+.prog.ind i{width:30%;animation:slide 1.1s linear infinite}
+@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(340%)}}
+.status{font-size:12px;color:var(--mut);margin-top:8px;min-height:18px}
+.status.err{color:var(--bad)}
+.status.ok{color:var(--ok)}
+.warn{border:1px solid #4a3d12;background:#16130a;color:#e9d27a;border-radius:6px;padding:8px 10px;font-size:12px;margin-top:12px;display:none}
+.warn.on{display:block}
+.hist{padding:14px 18px;border-top:1px solid var(--line)}
+.hist ol{list-style:none;margin:10px 0 0;padding:0}
+.hist li{display:flex;justify-content:space-between;gap:10px;padding:7px 0;border-top:1px solid var(--line);font-size:12px}
+.hist li:first-child{border-top:0}
+.hist .hn{font-family:var(--mono);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hist .hm{color:var(--mut);font-size:11px}
+.hist .empty{color:var(--dim);font-size:12px;padding:6px 0}
+.soc{margin-top:26px}
+.soctbl{width:100%;border-collapse:collapse;font-size:12.5px}
+.soctbl th{text-align:left;font:600 10px/1 var(--mono);letter-spacing:.12em;color:var(--dim);text-transform:uppercase;padding:8px 10px;border-bottom:1px solid var(--line2)}
+.soctbl td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+.soctbl td:first-child{font-family:var(--mono);color:var(--ice);white-space:nowrap}
+.foot{margin-top:22px;color:var(--dim);font-size:11px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+@media (max-width:1150px){.templates{grid-template-columns:repeat(3,minmax(0,1fr))}.cats{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:900px){.layout{grid-template-columns:1fr}.side{position:static}.top{flex-direction:column;align-items:flex-start}.src{grid-template-columns:1fr}.src div{border-left:0;border-top:1px solid var(--line)}.src div:first-child{border-top:0}}
+@media (max-width:620px){.templates{grid-template-columns:1fr 1fr}.cats{grid-template-columns:1fr}.wrap{padding:16px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <div class="eyebrow">GARDA-IoT · SOC</div>
+      <h1>Laporan &amp; Log</h1>
+      <div class="sub">Unduh log dan laporan dari Raspberry Pi. Waktu mengikuti jam Pi (<span id="tzName">WIB</span>). Deteksi tetap berjalan selama pengunduhan.</div>
+    </div>
+    <div class="src" aria-label="Data tersedia">
+      <div><div class="k">Data tersedia</div><div class="v" id="srcRange">memuat…</div></div>
+      <div><div class="k">Ukuran log</div><div class="v" id="srcSize">–</div></div>
+      <div><div class="k">Jam Pi</div><div class="v" id="srcNow">–</div></div>
+    </div>
+  </header>
+
+  <div class="sect">Template cepat · satu klik</div>
+  <div class="templates" id="templates"></div>
+
+  <div class="layout">
+    <div class="panel">
+      <div class="step">
+        <div class="stephead"><span class="num">01</span><span class="stepttl">Rentang waktu</span><span class="stephint">berakhir sekarang, atau pilih Kustom</span></div>
+        <div class="groups" id="presetGroups"></div>
+        <div class="custom" id="custom">
+          <label for="fromIn">DARI</label><input type="datetime-local" id="fromIn" step="60">
+          <label for="toIn">SAMPAI</label><input type="datetime-local" id="toIn" step="60">
+        </div>
+      </div>
+      <div class="step">
+        <div class="stephead"><span class="num">02</span><span class="stepttl">Pecah menjadi beberapa file</span><span class="stephint">batas shift 00·08·16, hari mulai 00:00, minggu mulai Senin</span></div>
+        <div class="seg" id="splitSeg" role="group" aria-label="Pecah per"></div>
+      </div>
+      <div class="step">
+        <div class="stephead"><span class="num">03</span><span class="stepttl">Kategori</span><span class="stephint" id="catHint">angka = jumlah baris di rentang</span></div>
+        <div class="cats" id="cats"></div>
+        <div class="catbar"><button class="link" id="catAll" type="button">Pilih semua</button><button class="link" id="catSec" type="button">Hanya keamanan</button><button class="link" id="catNone" type="button">Kosongkan</button></div>
+      </div>
+      <div class="step">
+        <div class="stephead"><span class="num">04</span><span class="stepttl">Format</span></div>
+        <div class="fmtrow">
+          <div class="group"><div class="gl">File</div><div class="seg" id="fmtSeg" role="group" aria-label="Format"></div></div>
+          <div class="group"><div class="gl">Telemetri</div><div class="seg" id="telSeg" role="group" aria-label="Resolusi telemetri"></div></div>
+        </div>
+        <div class="note"><b>CSV</b> untuk Excel/pandas · <b>JSONL</b> baris asli, bisa di-ingest ulang ke SIEM · <b>Laporan</b> HTML siap cetak ke PDF (KPI, waktu respons, daftar insiden, pemetaan MITRE). Setiap paket berisi <b>SHA256SUMS.txt</b> dan manifest untuk integritas bukti.</div>
+      </div>
+    </div>
+
+    <aside class="side panel">
+      <div class="sum">
+        <div class="ttl">Paket unduhan</div>
+        <div class="range" id="sumRange">–</div>
+        <dl class="kv">
+          <dt>Bagian (file per periode)</dt><dd id="sumParts">–</dd>
+          <dt>Baris event</dt><dd id="sumEvents">–</dd>
+          <dt>Baris telemetri (perkiraan)</dt><dd id="sumTel">–</dd>
+          <dt>Ukuran sebelum zip (perkiraan)</dt><dd id="sumSize">–</dd>
+        </dl>
+        <div class="warn" id="warn"></div>
+        <button class="dl" id="dlBtn" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+          <span id="dlTxt">Unduh paket ZIP</span>
+        </button>
+        <div class="prog" id="prog"><i></i></div>
+        <div class="status" id="status" role="status" aria-live="polite"></div>
+      </div>
+      <div class="hist">
+        <div class="ttl" style="font:600 10.5px/1 var(--mono);letter-spacing:.18em;color:var(--mut);text-transform:uppercase">Riwayat unduhan</div>
+        <ol id="hist"></ol>
+      </div>
+    </aside>
+  </div>
+
+  <div class="soc">
+    <div class="sect">Panduan periode laporan SOC</div>
+    <table class="soctbl">
+      <thead><tr><th>Periode</th><th>Dipakai untuk</th><th>Isi yang disarankan</th></tr></thead>
+      <tbody>
+        <tr><td>1 · 3 · 6 jam</td><td>Tinjauan insiden (incident review) segera setelah alert</td><td>Insiden, deteksi, notifikasi, telemetri mentah, JSONL sebagai bukti</td></tr>
+        <tr><td>8 · 12 jam</td><td>Serah terima shift analis SOC (shift handover)</td><td>Laporan + insiden + notifikasi + aksi operator</td></tr>
+        <tr><td>24 jam</td><td>Laporan harian operasional</td><td>Laporan + semua event, telemetri ringkas per menit</td></tr>
+        <tr><td>7 · 14 hari</td><td>Laporan mingguan / sprint, tren alarm palsu</td><td>Dipecah per hari, telemetri per menit</td></tr>
+        <tr><td>30 hari</td><td>Laporan bulanan untuk manajemen, arsip bukti</td><td>Dipecah per minggu, laporan + CSV, simpan SHA256SUMS</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="foot"><span>GARDA-IoT · layanan laporan <span id="ver">–</span> · hanya membaca log, tidak mengubah sistem</span><span>Dashboard live: <a class="link" id="dashLink" href="#">/garda/dashboard</a></span></div>
+</div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const state = { preset: "24h", split: "none", cats: new Set(["insiden","deteksi","notifikasi","operator","eksperimen","sistem"]), fmts: new Set(["csv","html"]), tel: "60s", info: null, busy: false };
+const FMT = [["csv","CSV"],["jsonl","JSONL"],["html","Laporan"]];
+const TEL = [["raw","Mentah"],["10s","Per 10 detik"],["60s","Per menit"]];
+const SECURITY = ["insiden","deteksi","notifikasi","operator"];
+const TEMPLATES = [
+  {code:"SHIFT · 8J", t:"Laporan shift", d:"8 jam terakhir. Laporan, insiden, notifikasi, aksi operator.", set:{preset:"8h",split:"none",cats:SECURITY,fmts:["csv","html"],tel:"60s"}},
+  {code:"HARIAN · 24J", t:"Laporan harian", d:"24 jam terakhir. Semua event, telemetri per menit.", set:{preset:"24h",split:"none",cats:["insiden","deteksi","notifikasi","operator","eksperimen","sistem","telemetri"],fmts:["csv","html"],tel:"60s"}},
+  {code:"MINGGUAN · 7H", t:"Laporan mingguan", d:"7 hari, dipecah per hari. Laporan tiap hari + ringkasan.", set:{preset:"7d",split:"24h",cats:["insiden","deteksi","notifikasi","operator","eksperimen","telemetri"],fmts:["csv","html"],tel:"60s"}},
+  {code:"BULANAN · 30H", t:"Laporan bulanan", d:"30 hari, dipecah per minggu. Untuk arsip dan manajemen.", set:{preset:"30d",split:"7d",cats:SECURITY.concat(["eksperimen"]),fmts:["csv","html"],tel:"60s"}},
+  {code:"PAPER · DATA", t:"Paket data riset", d:"24 jam, telemetri mentah + dataset ML + JSONL asli.", set:{preset:"24h",split:"none",cats:["insiden","deteksi","eksperimen","telemetri","dataset"],fmts:["csv","jsonl","html"],tel:"raw"}},
+];
+
+function el(tag, attrs, ...kids){
+  const e = document.createElement(tag);
+  for (const [k,v] of Object.entries(attrs||{})) {
+    if (k === "class") e.className = v; else if (k === "text") e.textContent = v; else e.setAttribute(k, v);
+  }
+  for (const k of kids) if (k != null) e.append(k);
+  return e;
+}
+function fmtBytes(n){ if(n==null) return "–"; const u=["B","KB","MB","GB"]; let i=0; while(n>=1024&&i<u.length-1){n/=1024;i++} return (i?n.toFixed(1):n)+" "+u[i]; }
+function fmtInt(n){ return n==null ? "–" : Number(n).toLocaleString("id-ID"); }
+function pad(n){ return String(n).padStart(2,"0"); }
+// Waktu lokal Pi (offset tetap dari /api/info), bukan zona waktu browser.
+function piLocal(unix){ const off=(state.info?state.info.utc_offset:7)*3600; const d=new Date((unix+off)*1000); return `${d.getUTCFullYear()}-${pad(d.getUTCMonth()+1)}-${pad(d.getUTCDate())}T${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`; }
+
+function buildSeg(container, items, current, onPick){
+  container.replaceChildren();
+  for (const [id,label] of items){
+    const b = el("button",{type:"button","aria-pressed":String(current(id)),text:label});
+    b.addEventListener("click",()=>{ onPick(id); });
+    container.append(b);
+  }
+}
+function render(){
+  // preset
+  const groups = new Map();
+  for (const p of state.info.preset){ if(!groups.has(p.group)) groups.set(p.group,[]); groups.get(p.group).push([p.id,p.label]); }
+  groups.set("Lainnya",[["custom","Kustom"]]);
+  const pg = $("presetGroups"); pg.replaceChildren();
+  for (const [g,items] of groups){
+    const seg = el("div",{class:"seg",role:"group","aria-label":g});
+    buildSeg(seg, items, (id)=>state.preset===id, (id)=>{ state.preset=id; if(id==="custom") initCustom(); render(); schedulePreview(); });
+    pg.append(el("div",{class:"group"}, el("div",{class:"gl",text:g}), seg));
+  }
+  $("custom").classList.toggle("on", state.preset==="custom");
+  buildSeg($("splitSeg"), state.info.pecah.map(s=>[s.id,s.label]), (id)=>state.split===id, (id)=>{state.split=id; render(); schedulePreview();});
+  buildSeg($("fmtSeg"), FMT, (id)=>state.fmts.has(id), (id)=>{ state.fmts.has(id)?state.fmts.delete(id):state.fmts.add(id); render(); updateSummary(); });
+  buildSeg($("telSeg"), TEL, (id)=>state.tel===id, (id)=>{state.tel=id; render(); updateSummary();});
+  // kategori
+  const cats = $("cats"); cats.replaceChildren();
+  for (const c of state.info.kategori){
+    const b = el("button",{type:"button",class:"cat","aria-pressed":String(state.cats.has(c.id)),"data-id":c.id},
+      el("span",{class:"box"}), el("div",{class:"n",text:c.label}), el("div",{class:"d",text:c.desc}), el("span",{class:"c","data-count":c.id,text:countText(c.id)}));
+    b.addEventListener("click",()=>{ state.cats.has(c.id)?state.cats.delete(c.id):state.cats.add(c.id); render(); updateSummary(); });
+    cats.append(b);
+  }
+  updateSummary();
+}
+function countText(id){
+  const p = state.preview; if(!p) return "";
+  if (id==="telemetri") return "≈ "+fmtInt(p.telemetri_perkiraan)+" sampel";
+  if (id==="dataset") return "≈ "+fmtInt(p.dataset_perkiraan)+" baris";
+  const v = p.event_per_kategori[id]; return v==null ? "" : fmtInt(v)+" event";
+}
+function initCustom(){
+  const now = state.info ? state.info.sekarang_unix : Date.now()/1000;
+  if(!$("toIn").value) $("toIn").value = piLocal(now);
+  if(!$("fromIn").value) $("fromIn").value = piLocal(now-86400);
+}
+function rangeParams(){
+  const q = new URLSearchParams();
+  if (state.preset==="custom"){ q.set("preset","custom"); q.set("from",$("fromIn").value); q.set("to",$("toIn").value); }
+  else { q.set("preset",state.preset); q.set("end_unix", String(Math.floor(state.endUnix))); }
+  q.set("split",state.split);
+  return q;
+}
+let pvTimer=null;
+function schedulePreview(){ clearTimeout(pvTimer); pvTimer=setTimeout(loadPreview, 250); }
+async function loadPreview(){
+  state.endUnix = Date.now()/1000 - state.clockSkew;
+  try{
+    const r = await fetch("api/preview?"+rangeParams().toString());
+    const j = await r.json();
+    if(!r.ok){ state.preview=null; setStatus(j.error||"gagal",true); updateSummary(); return; }
+    state.preview=j; setStatus("");
+    document.querySelectorAll("[data-count]").forEach(e=>{ e.textContent=countText(e.dataset.count); });
+    updateSummary();
+  }catch(e){ setStatus("Pi tidak menjawab",true); }
+}
+function estimate(){
+  const p=state.preview; if(!p) return null;
+  let rows=0, bytes=0;
+  for (const c of state.cats){ if(p.event_per_kategori[c]!=null){ rows+=p.event_per_kategori[c]; } }
+  const evBytes = rows*420*((state.fmts.has("csv")?1:0)+(state.fmts.has("jsonl")?1:0));
+  let tel=0, telBytes=0;
+  if (state.cats.has("telemetri")){
+    tel = p.telemetri_perkiraan;
+    const div = state.tel==="raw"?1:(state.tel==="10s"?15:90);
+    if(state.fmts.has("csv")) telBytes += (p.telemetri_bytes_perkiraan*0.45)/div;
+    if(state.fmts.has("jsonl")) telBytes += p.telemetri_bytes_perkiraan;
+    tel = state.tel==="raw"?tel:Math.ceil(tel/div);
+  }
+  if (state.cats.has("dataset")) telBytes += p.dataset_perkiraan*85;
+  bytes = evBytes+telBytes;
+  return {rows, tel, bytes};
+}
+function updateSummary(){
+  const p=state.preview;
+  $("sumRange").replaceChildren(p? document.createTextNode(`${p.dari}\n→ ${p.sampai}`) : document.createTextNode("–"), el("small",{text: p? `${state.info.zona} · ${describeRange()}`:""}));
+  $("sumParts").textContent = p? fmtInt(p.bagian):"–";
+  const est = estimate();
+  $("sumEvents").textContent = est? fmtInt(est.rows):"–";
+  $("sumTel").textContent = est? (state.cats.has("telemetri")? fmtInt(est.tel)+(state.tel==="raw"?"":" baris ringkas"):"tidak dipilih"):"–";
+  $("sumSize").textContent = est? "≈ "+fmtBytes(est.bytes):"–";
+  const warns=[];
+  if (est && state.cats.has("telemetri") && state.tel==="raw" && p.telemetri_perkiraan>400000) warns.push("Telemetri mentah sebesar ini butuh beberapa menit untuk disiapkan di Pi. Untuk laporan, pilih Per menit.");
+  if (p && p.bagian>60) warns.push(`${p.bagian} bagian akan dibuat. Pecahan yang lebih besar lebih mudah dibaca.`);
+  if (state.info && p && state.info.sumber.telemetri.mulai_unix && state.preset!=="custom"){
+    const startData = state.info.sumber.telemetri.mulai_unix, want = state.endUnix - (state.info.preset.find(x=>x.id===state.preset)||{seconds:0}).seconds;
+    if (want < startData-60) warns.push(`Data baru tersedia sejak ${p.data_mulai}. Bagian sebelum itu kosong.`);
+  }
+  const w=$("warn"); w.textContent=warns.join(" "); w.classList.toggle("on", warns.length>0);
+  const noCat = state.cats.size===0 && !(state.fmts.size===1 && state.fmts.has("html"));
+  $("dlBtn").disabled = state.busy || !p || state.fmts.size===0 || noCat;
+  $("dlTxt").textContent = state.busy? "Menyiapkan…" : (p && p.bagian>1 ? `Unduh ${p.bagian} bagian (ZIP)` : "Unduh paket ZIP");
+}
+function describeRange(){
+  if(state.preset==="custom") return "kustom";
+  const pr = state.info.preset.find(x=>x.id===state.preset); const sp = state.info.pecah.find(x=>x.id===state.split);
+  return `${pr?pr.label:""} · ${sp?sp.label.toLowerCase():""}`;
+}
+function setStatus(t,err,ok){ const s=$("status"); s.textContent=t||""; s.className="status"+(err?" err":"")+(ok?" ok":""); }
+
+async function download(label){
+  if(state.busy) return;
+  state.busy=true; updateSummary(); document.querySelectorAll(".tpl").forEach(t=>t.classList.add("busy"));
+  const q = rangeParams();
+  q.set("cats",[...state.cats].join(",")); q.set("fmt",[...state.fmts].join(",")); q.set("tel",state.tel);
+  if(label) q.set("label",label);
+  const prog=$("prog"); prog.classList.add("on","ind"); prog.firstElementChild.style.width="";
+  setStatus("Menyiapkan paket di Raspberry Pi…");
+  const t0=performance.now();
+  try{
+    const r = await fetch("api/export?"+q.toString());
+    if(!r.ok){ let m="gagal"; try{ m=(await r.json()).error||m; }catch(e){} throw new Error(m); }
+    const total = Number(r.headers.get("Content-Length"))||0;
+    const name = (r.headers.get("Content-Disposition")||"").match(/filename="([^"]+)"/);
+    const fname = name? name[1] : "GARDA_laporan.zip";
+    prog.classList.remove("ind");
+    const reader=r.body.getReader(); const chunks=[]; let got=0;
+    for(;;){ const {done,value}=await reader.read(); if(done) break; chunks.push(value); got+=value.length;
+      if(total){ prog.firstElementChild.style.width=(100*got/total).toFixed(1)+"%"; }
+      setStatus(`Mengunduh ${fmtBytes(got)}${total?" / "+fmtBytes(total):""}`); }
+    const blob=new Blob(chunks,{type:"application/zip"});
+    const a=el("a",{href:URL.createObjectURL(blob),download:fname}); document.body.append(a); a.click(); a.remove();
+    setTimeout(()=>URL.revokeObjectURL(a.href),30000);
+    const secs=((performance.now()-t0)/1000).toFixed(1);
+    setStatus(`Selesai · ${fname} · ${fmtBytes(got)} · ${secs} s`, false, true);
+    pushHist({name:fname,size:got,at:new Date().toLocaleString("id-ID"),q:q.toString(),preset:state.preset,label:label||describeRange()});
+  }catch(e){ setStatus(String(e.message||e),true); }
+  finally{ state.busy=false; prog.classList.remove("on","ind"); document.querySelectorAll(".tpl").forEach(t=>t.classList.remove("busy")); updateSummary(); }
+}
+function pushHist(h){ let a=[]; try{a=JSON.parse(localStorage.getItem("gardaRepHist")||"[]")}catch(e){} a.unshift(h); a=a.slice(0,8); localStorage.setItem("gardaRepHist",JSON.stringify(a)); renderHist(); }
+function renderHist(){
+  let a=[]; try{a=JSON.parse(localStorage.getItem("gardaRepHist")||"[]")}catch(e){}
+  const ol=$("hist"); ol.replaceChildren();
+  if(!a.length){ ol.append(el("li",{class:"empty",text:"Belum ada unduhan dari browser ini."})); return; }
+  for(const h of a){
+    const again=el("button",{class:"link",type:"button",text:"ulang"});
+    again.addEventListener("click",()=>{ applyQuery(h.q); download(); });
+    ol.append(el("li",{}, el("div",{style:"min-width:0"}, el("div",{class:"hn",text:h.name,title:h.name}), el("div",{class:"hm",text:`${h.at} · ${fmtBytes(h.size)}`})), again));
+  }
+}
+function applyQuery(qs){
+  const q=new URLSearchParams(qs);
+  state.preset=q.get("preset")||"24h";
+  if(state.preset==="custom"){ $("fromIn").value=q.get("from")||""; $("toIn").value=q.get("to")||""; }
+  state.split=q.get("split")||"none";
+  state.cats=new Set((q.get("cats")||"").split(",").filter(Boolean));
+  state.fmts=new Set((q.get("fmt")||"csv").split(",").filter(Boolean));
+  state.tel=q.get("tel")||"60s";
+  render(); state.endUnix = Date.now()/1000 - state.clockSkew;
+}
+function applyTemplate(t){
+  state.preset=t.set.preset; state.split=t.set.split; state.cats=new Set(t.set.cats); state.fmts=new Set(t.set.fmts); state.tel=t.set.tel;
+  render();
+}
+function buildTemplates(){
+  const box=$("templates"); box.replaceChildren();
+  for(const t of TEMPLATES){
+    const b=el("button",{type:"button",class:"tpl"}, el("span",{class:"code",text:t.code}), el("span",{class:"t",text:t.t}), el("span",{class:"d",text:t.d}),
+      el("span",{class:"go"}, el("span",{text:"Unduh ZIP"}), el("span",{text:"↓"})));
+    b.addEventListener("click", async ()=>{ applyTemplate(t); await loadPreview(); download(t.t); });
+    box.append(b);
+  }
+}
+async function init(){
+  $("dashLink").href = `${location.protocol}//${location.hostname}:5000/garda/dashboard`;
+  try{
+    const r=await fetch("api/info"); if(!r.ok) throw new Error((await r.json()).error||"gagal");
+    const j=await r.json(); state.info=j; state.clockSkew = Date.now()/1000 - j.sekarang_unix;
+  }catch(e){ $("srcRange").textContent="tidak tersedia"; setStatus(String(e.message||e),true); return; }
+  const s=state.info.sumber;
+  $("tzName").textContent=state.info.zona; $("ver").textContent="v"+state.info.versi;
+  $("srcRange").replaceChildren(document.createTextNode("dari "+(s.telemetri.mulai||s.events.mulai||"–").slice(0,16)), el("small",{text:"sampai "+(s.telemetri.akhir||s.events.akhir||"–").slice(0,16)}));
+  $("srcSize").replaceChildren(document.createTextNode(fmtBytes(s.events.bytes+s.telemetri.bytes+s.dataset.bytes)), el("small",{text:`ruang kosong ${fmtBytes(state.info.ruang_tmp_bytes)}`}));
+  const tick=()=>{ const u=Date.now()/1000-state.clockSkew; const t=piLocal(u); $("srcNow").replaceChildren(document.createTextNode(t.slice(11)+":"+pad(Math.floor(u)%60)), el("small",{text:t.slice(0,10)+" "+state.info.zona})); };
+  tick(); setInterval(tick,1000);
+  buildTemplates(); renderHist(); render(); loadPreview();
+  $("dlBtn").addEventListener("click",()=>download());
+  $("fromIn").addEventListener("change",schedulePreview); $("toIn").addEventListener("change",schedulePreview);
+  $("catAll").addEventListener("click",()=>{ state.cats=new Set(state.info.kategori.map(c=>c.id)); render(); });
+  $("catSec").addEventListener("click",()=>{ state.cats=new Set(SECURITY); render(); });
+  $("catNone").addEventListener("click",()=>{ state.cats=new Set(); render(); });
+}
+init();
+</script>
+</body>
+</html>

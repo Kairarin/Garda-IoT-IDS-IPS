@@ -99,6 +99,7 @@ for p in "$LIVE_DIR/server.py" "$LIVE_DIR/garda_observability.py" "$LIVE_DIR/dos
          "$LIVE_DIR/dashboard.html" /opt/garda-iot /usr/local/bin/telegram_webhook.py \
          /var/ossec/active-response/bin/ids_alert.py /etc/systemd/system/telegram-webhook.service \
          /etc/systemd/system/garda-ids.service /etc/systemd/system/garda-net.service \
+         /etc/systemd/system/garda-reports.service \
          /etc/garda-iot /etc/ids-telegram.env /usr/local/bin/garda-monitor /etc/sudoers.d/garda-nft; do
   backup "$p"
 done
@@ -118,6 +119,7 @@ set -u
 B="$BACKUP"
 echo "[ROLLBACK] menghentikan service baru..."
 systemctl disable --now garda-ids.service 2>/dev/null
+systemctl disable --now garda-reports.service 2>/dev/null
 systemctl disable garda-net.service 2>/dev/null
 systemctl stop telegram-webhook.service 2>/dev/null
 while read -r p; do [ -n "\$p" ] && rm -rf "\$p"; done < "\$B/created.txt"
@@ -205,6 +207,7 @@ install -d -m 755 /opt/garda-iot /opt/garda-iot/deploy/scripts /opt/garda-iot/de
 install -m 644 "$REPO/edge-server/garda_observability.py" /opt/garda-iot/garda_observability.py
 install -m 644 "$REPO/edge-server/garda_xai.py" "$REPO/edge-server/garda_offenders.py" /opt/garda-iot/
 install -m 644 "$REPO/edge-server/dashboard.html" /opt/garda-iot/dashboard.html
+install -m 644 "$REPO/edge-server/garda_reports.py" "$REPO/edge-server/garda_reports.html" /opt/garda-iot/
 install -m 755 "$REPO/deploy/scripts/setup_namespace.sh" "$REPO/deploy/scripts/setup_nftables.sh" /opt/garda-iot/deploy/scripts/
 install -m 644 "$REPO/deploy/nftables/ids_ips_auto.nft.template" /opt/garda-iot/deploy/nftables/
 install -m 750 "$REPO/alerting/telegram_webhook.py" /usr/local/bin/telegram_webhook.py
@@ -261,6 +264,8 @@ install -m 644 "$REPO/deploy/systemd/garda-net.service" /etc/systemd/system/gard
 sed -e "s|__USER__|$GARDA_USER|g" -e "s|__LIVE_DIR__|$LIVE_DIR|g" -e "s|__PYTHON__|$PY|g" \
     "$REPO/deploy/systemd/garda-ids.service" > /etc/systemd/system/garda-ids.service
 install -m 644 "$REPO/deploy/systemd/telegram-webhook.service" /etc/systemd/system/telegram-webhook.service
+sed -e "s|__USER__|$GARDA_USER|g" -e "s|__LIVE_DIR__|$LIVE_DIR|g" -e "s|__PYTHON__|$PY|g" \
+    "$REPO/deploy/systemd/garda-reports.service" > /etc/systemd/system/garda-reports.service
 systemctl daemon-reload
 
 if [ -n "$MANUAL_PID" ]; then
@@ -277,6 +282,13 @@ systemctl restart garda-ids.service
 if [ -f /etc/ids-telegram.env ]; then
   systemctl enable telegram-webhook.service >/dev/null 2>&1
   systemctl restart telegram-webhook.service
+fi
+# Laporan & Log (port 5080): terpisah, hanya membaca log. Gagal = peringatan saja.
+if "$PY" -c "import waitress" 2>/dev/null; then
+  systemctl enable garda-reports.service >/dev/null 2>&1
+  systemctl restart garda-reports.service || warn "garda-reports gagal start (journalctl -u garda-reports)"
+else
+  warn "waitress belum terpasang di venv; layanan Laporan & Log dilewati"
 fi
 
 # ---------- 6. Verifikasi ----------
@@ -309,6 +321,7 @@ cat <<DONE
 ------------------------------------------------------------------
  Tampilan terminal live : garda-monitor
  Dashboard web          : http://192.168.1.19:5000/garda/dashboard
+ Laporan & Log (unduh)  : http://192.168.1.19:5080/
  Uji serangan           : cd $LIVE_DIR && sudo ip netns exec ids-attacker $PY dos_attack.py
  Uji putus-sambung      : ... dos_attack.py --pulse 15:10 --duration 120
  Reset riwayat pelaku   : garda-reset-ips   (antar-run eksperimen; cek: garda-reset-ips --status)

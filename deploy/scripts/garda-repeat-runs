@@ -1,0 +1,856 @@
+#!/usr/bin/env python3
+"""
+garda-repeat-runs · ulangi run serangan DoS dari kondisi awal yang sama
+=======================================================================
+Untuk data paper, setiap run harus mulai dari kondisi yang sama. Per run:
+
+  1. Tunggu tenang: tidak ada kasus IDS aktif, label normal, tidak ada
+     blokir, tidak ada trafik penguji ke ESP32 dan tidak ada sisa koneksi TCP
+     penguji, berturut-turut selama --quiet detik, dan minimal --gap detik
+     sejak serangan sebelumnya berhenti. Serangan dimulai tepat saat IDS
+     NORMAL dengan K=0 (noise ML membuat K sesekali 1 walau tanpa serangan).
+  2. garda-reset-ips (diulang bila ditolak). Tidak menyerang bila reset
+     gagal atau blokir berikutnya bukan --expect-block (60) detik.
+  3. dos_attack.py dengan parameter bawaan (argumen setelah "--" diteruskan).
+  4. Nilai run: sah / tidak sah + alasan, tulis ke summary.csv.
+
+Skrip ini tidak mengubah layanan garda-ids, nftables, atau konfigurasi. Ia
+hanya membaca status dan log, lalu memanggil garda-reset-ips dan
+dos_attack.py, sama seperti langkah manual.
+
+Ctrl+C saat menunggu: berhenti, tidak ada serangan. Ctrl+C saat serangan:
+dos_attack.py berhenti dengan rapi (label kembali normal), run dicatat
+"dihentikan", batch selesai.
+
+Pemakaian (di Raspberry Pi):
+  sudo garda-repeat-runs                         # 10 run
+  sudo garda-repeat-runs --runs 3
+  sudo garda-repeat-runs --sah 10 --runs 15      # ulangi sampai 10 run sah (maks. 15)
+  sudo garda-repeat-runs --check                 # cek kondisi sekarang saja
+  garda-repeat-runs --audit --date 2026-12-22    # nilai run yang sudah ada (hanya baca)
+  sudo garda-repeat-runs -- --duration 120       # argumen untuk dos_attack.py
+"""
+import argparse
+import csv
+import json
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+# ---------------------------------------------------------------------------
+# Konfigurasi
+# ---------------------------------------------------------------------------
+
+def load_env(path):
+    values = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    values[k.strip()] = v.split(" #", 1)[0].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return values
+
+
+ENV = load_env(os.environ.get("GARDA_ENV_FILE", "/etc/garda-iot/garda.env"))
+PORT = ENV.get("GARDA_PORT", "5000")
+ESP32_IP = ENV.get("GARDA_ESP32_IP", "")
+LIVE_DIR = os.environ.get("GARDA_LIVE_DIR") or ENV.get("GARDA_LIVE_DIR") or "/home/zidan/ids_server"
+LOG_DIR = os.environ.get("GARDA_LOG_DIR", "/var/log/garda-iot")
+NETNS = "ids-attacker"
+RESET_BIN = "/usr/local/bin/garda-reset-ips"
+
+TZ_LOCAL = timezone(timedelta(hours=7))
+DEFAULT_ATTACK_SECONDS = 80.0          # durasi bawaan dos_attack.py
+
+# Event yang berarti ada campur tangan selama run (run tidak sah).
+INTERFERING = {"OFFENDER_RESET", "UNBLOCK_APPLIED", "CASE_INTERRUPTED_BY_RESTART",
+               "AUTO_BLOCK_FAILED", "IGNORE_APPLIED", "IGNORE_REQUEST",
+               "OVERRIDE_APPLIED_AFTER_AUTO_BLOCK", "OVERRIDE_APPLIED_BEFORE_AUTO_BLOCK"}
+
+# State telemetri yang berarti kasus serangan masih berjalan. "UNDER MONITORING"
+# dan "SUSPICIOUS" muncul juga tanpa serangan (noise ML ~14 % sampel, K biasanya 1).
+ACTIVE_CASE_STATES = {"CONFIRMED DOS ATTACK", "DOS ATTACK IN PROGRESS", "RECOVERY MONITORING",
+                      "CONFIRM_DOS_ATTACK", "DOS_ATTACK", "RECOVERY_MONITORING"}
+
+SUMMARY_FIELDS = ["no", "run_id", "mulai", "selesai", "durasi_s", "sah", "alasan",
+                  "tenang_sebelum_s", "esp32_tenang_sebelum_s", "k_saat_mulai", "reset_percobaan",
+                  "ml_dos_pertama_s", "terkonfirmasi_s", "auto_block_s", "pelanggaran_ke",
+                  "blokir_s", "jalur_blokir", "aturan_perpanjangan", "log"]
+
+
+def fnum(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def rnd(x, n=2):
+    return None if x is None else round(x, n)
+
+
+def hhmmss(t):
+    return datetime.fromtimestamp(t, TZ_LOCAL).strftime("%H:%M:%S") if t else ""
+
+
+def stamp():
+    return datetime.now(TZ_LOCAL).strftime("%H:%M:%S")
+
+
+# ---------------------------------------------------------------------------
+# Penilaian satu run (fungsi murni: dipakai batch dan --audit)
+# ---------------------------------------------------------------------------
+
+def judge_run(run_id, events, tel, meta, expect_duration=DEFAULT_ATTACK_SECONDS,
+              expect_block=60, duration_tol=2.0, min_esp32_quiet=10.0, min_quiet=5.0):
+    """events/tel: list dict dengan 'timestamp_unix', urut waktu.
+    Mengembalikan dict: valid, reasons, metrik waktu."""
+    reasons = []
+    res = {"run_id": run_id, "valid": False, "reasons": reasons, "start": None, "end": None}
+    ev = sorted((e for e in events if fnum(e.get("timestamp_unix")) is not None),
+                key=lambda e: float(e["timestamp_unix"]))
+    tl = sorted((r for r in tel if fnum(r.get("timestamp_unix")) is not None),
+                key=lambda r: float(r["timestamp_unix"]))
+    start_ev = next((e for e in ev if e.get("event_name") == "LABEL_CHANGED"
+                     and e.get("label") == "dos" and e.get("run_id") == run_id), None)
+    if start_ev is None:
+        reasons.append("label dos untuk run ini tidak tercatat")
+        return res
+    s = float(start_ev["timestamp_unix"])
+    end_ev = next((e for e in ev if e.get("event_name") == "LABEL_CHANGED"
+                   and float(e["timestamp_unix"]) > s), None)
+    e_ = float(end_ev["timestamp_unix"]) if end_ev else None
+    res["start"], res["end"] = s, e_
+    if end_ev is None:
+        reasons.append("label normal setelah run belum tercatat")
+    elif end_ev.get("label") == "dos":
+        reasons.append("run lain dimulai sebelum run ini selesai")
+
+    # Durasi dan label dari ringkasan dos_attack.py (runs/<run_id>.json).
+    dur = fnum((meta or {}).get("duration_seconds"))
+    if dur is None and e_ is not None:
+        dur = e_ - s
+    res["duration_s"] = rnd(dur)
+    if not meta:
+        reasons.append("ringkasan runs/<run_id>.json tidak ada")
+    elif meta.get("labelled") is not True:
+        reasons.append("label otomatis gagal")
+    if dur is not None and dur < expect_duration - duration_tol:
+        reasons.append(f"serangan hanya {dur:.1f} dtk (< {expect_duration:g})")
+
+    # Kondisi awal dari telemetri sebelum label dos.
+    pre = [r for r in tl if s - 300.0 <= float(r["timestamp_unix"]) < s]
+    last = pre[-1] if pre else None
+    if last is None or s - float(last["timestamp_unix"]) > 5.0:
+        reasons.append("tidak ada telemetri tepat sebelum run")
+    else:
+        if last.get("final_state") in ACTIVE_CASE_STATES:
+            reasons.append(f"kasus IDS sebelumnya masih aktif saat mulai ({last.get('final_state')})")
+        k = int(fnum(last.get("attack_counter")) or 0)
+        res["k_at_start"] = k
+        if k:
+            # K=1 karena noise biasa terjadi; masalah hanya bila K tidak sempat kembali 0
+            # sebelum konfirmasi (deteksi tampak lebih cepat = curi start).
+            t_conf = next((float(e["timestamp_unix"]) for e in ev if e.get("event_name") == "DOS_CONFIRMED"
+                           and float(e["timestamp_unix"]) >= s), None)
+            upto = t_conf if t_conf is not None else (e_ if e_ is not None else s + 30.0)
+            if not any(int(fnum(r.get("attack_counter")) or 0) == 0 for r in tl
+                       if s <= float(r["timestamp_unix"]) <= upto):
+                reasons.append(f"counter K sudah {k} saat mulai dan tidak kembali 0 sebelum konfirmasi (curi start)")
+        if last.get("block_active") is True:
+            reasons.append("IP penguji masih diblokir saat mulai")
+    t_flow = [float(r["timestamp_unix"]) for r in pre if (fnum(r.get("flow_pps")) or 0) >= 1.0]
+    t_esp = [float(r["timestamp_unix"]) for r in pre
+             if (fnum(r.get("flow_pps")) or 0) - (fnum(r.get("dropped_pps")) or 0) >= 1.0]
+    quiet = s - t_flow[-1] if t_flow else (s - float(pre[0]["timestamp_unix"]) if pre else 0.0)
+    esp_quiet = s - t_esp[-1] if t_esp else (s - float(pre[0]["timestamp_unix"]) if pre else 0.0)
+    res["quiet_before_s"], res["esp32_quiet_before_s"] = rnd(quiet, 1), rnd(esp_quiet, 1)
+    if pre and esp_quiet < min_esp32_quiet:
+        reasons.append(f"trafik penguji masih sampai ke ESP32 {esp_quiet:.1f} dtk sebelum mulai")
+    elif pre and quiet < min_quiet:
+        reasons.append(f"sisa trafik penguji {quiet:.1f} dtk sebelum mulai")
+
+    # Deteksi dan blokir selama run.
+    hi = e_ if e_ is not None else float("inf")
+    during = [e for e in ev if s <= float(e["timestamp_unix"]) <= hi]
+    conf = next((e for e in during if e.get("event_name") == "DOS_CONFIRMED"), None)
+    ab = next((e for e in during if e.get("event_name") == "AUTO_BLOCK"), None)
+    rows = [r for r in tl if s <= float(r["timestamp_unix"]) <= hi]
+    first_ml = next((r for r in rows if r.get("rf_prediction") == "dos"
+                     and r.get("xgb_prediction") == "dos"), None)
+    res["first_ml_s"] = rnd(float(first_ml["timestamp_unix"]) - s) if first_ml else None
+    res["confirmed_s"] = rnd(float(conf["timestamp_unix"]) - s) if conf else None
+    if conf is None:
+        reasons.append("tidak ada DOS_CONFIRMED")
+    if ab is None:
+        reasons.append("tidak ada AUTO_BLOCK")
+        res.update(auto_block_s=None, strike=None, block_s=None, path=None)
+    else:
+        strike = fnum(ab.get("offender_strike"))
+        block = fnum(ab.get("block_duration_seconds"))
+        ipc = fnum(ab.get("ips_counter"))
+        thr = fnum(ab.get("ips_threshold")) or fnum((rows[0] if rows else {}).get("ips_threshold")) or 20
+        path = "memori_pelaku" if ipc is not None and ipc < thr else "ambang"
+        res.update(auto_block_s=rnd(float(ab["timestamp_unix"]) - s),
+                   strike=int(strike) if strike is not None else None,
+                   block_s=int(block) if block is not None else None, path=path)
+        if strike != 1 or block != expect_block:
+            reasons.append(f"blokir ke-{res['strike']} ({res['block_s']} dtk), bukan blokir pertama {expect_block} dtk")
+        if path == "memori_pelaku":
+            reasons.append(f"Auto Block lewat memori pelaku berulang (ips_counter {int(ipc)} < {int(thr)})")
+    bad = sorted({e.get("event_name") for e in during
+                  if e.get("event_name") in INTERFERING and e is not start_ev})
+    if bad:
+        reasons.append("ada campur tangan selama run: " + ", ".join(bad))
+    res["valid"] = not reasons
+    return res
+
+
+# ---------------------------------------------------------------------------
+# Akses sistem nyata (Pi). Tes memakai tiruan dengan antarmuka yang sama.
+# ---------------------------------------------------------------------------
+
+class PiEnv:
+    def __init__(self, log_dir=LOG_DIR, live_dir=LIVE_DIR):
+        self.events_path = os.path.join(log_dir, "events.jsonl")
+        self.tel_path = os.path.join(log_dir, "telemetry.jsonl")
+        self.live_dir = live_dir
+
+    # waktu
+    def now(self):
+        return time.time()
+
+    def sleep(self, s):
+        time.sleep(s)
+
+    def say(self, msg):
+        print(f"[{stamp()}] {msg}", flush=True)
+
+    def write_raw(self, text):
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+    # status
+    def status(self):
+        import urllib.request
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{PORT}/status", timeout=5) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except Exception:
+            return None
+
+    def last_telemetry(self):
+        try:
+            with open(self.tel_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - 16384))
+                lines = f.read().decode("utf-8", "replace").splitlines()
+            for line in reversed(lines):
+                try:
+                    return json.loads(line)
+                except ValueError:
+                    continue
+        except OSError:
+            pass
+        return None
+
+    def nft_blocked(self):
+        """True/False, atau None bila nft tidak bisa dibaca."""
+        try:
+            r = subprocess.run(["nft", "list", "set", "inet", "ids_ips_auto", "blocked_attackers"],
+                               capture_output=True, text=True, timeout=10)
+        except Exception:
+            return None
+        if r.returncode != 0:
+            return None
+        return "elements" in r.stdout
+
+    def leftover_sockets(self):
+        """Jumlah koneksi TCP penguji ke ESP32 yang masih bisa mengirim paket
+        (semua kecuali TIME-WAIT), atau None bila tidak bisa dibaca."""
+        try:
+            r = subprocess.run(["ip", "netns", "exec", NETNS, "ss", "-Htan", "dst", ESP32_IP],
+                               capture_output=True, text=True, timeout=10)
+        except Exception:
+            return None
+        if r.returncode != 0:
+            return None
+        n = 0
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if parts and parts[0] not in ("TIME-WAIT", "LISTEN"):
+                n += 1
+        return n
+
+    # log
+    def _size(self, path):
+        try:
+            return os.path.getsize(path)
+        except OSError:
+            return 0
+
+    def offsets(self):
+        return {"events": self._size(self.events_path), "tel": self._size(self.tel_path)}
+
+    def _read_from(self, path, off):
+        """Baris lengkap sejak byte off -> (list dict, offset baru)."""
+        out = []
+        try:
+            with open(path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                if f.tell() < off:      # file dirotasi
+                    off = 0
+                f.seek(off)
+                data = f.read()
+        except OSError:
+            return out, off
+        cut = data.rfind(b"\n") + 1    # baris terakhir yang belum lengkap dibaca lain kali
+        for raw in data[:cut].splitlines():
+            try:
+                out.append(json.loads(raw))
+            except ValueError:
+                continue
+        return out, off + cut
+
+    def events_since(self, off):
+        return self._read_from(self.events_path, off["events"])[0]
+
+    def telemetry_since(self, off):
+        return self._read_from(self.tel_path, off["tel"])[0]
+
+    def tail_telemetry(self, tel_off):
+        """Telemetri baru sejak tel_off -> (rows, offset baru)."""
+        return self._read_from(self.tel_path, tel_off)
+
+    def last_attack_end(self):
+        """Waktu label kembali normal terakhir (akhir serangan terakhir)."""
+        try:
+            with open(self.events_path, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 2_000_000))
+                lines = f.read().decode("utf-8", "replace").splitlines()
+        except OSError:
+            return None
+        for line in reversed(lines):
+            if '"LABEL_CHANGED"' not in line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            return fnum(e.get("timestamp_unix"))
+        return None
+
+    def run_meta(self, run_id):
+        try:
+            with open(os.path.join(self.live_dir, "runs", f"{run_id}.json"), encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    # aksi
+    def run_reset(self, reason):
+        try:
+            r = subprocess.run([RESET_BIN, "--reason", reason], capture_output=True, text=True, timeout=30)
+            return r.returncode, (r.stdout + r.stderr).strip()
+        except subprocess.TimeoutExpired:
+            return 124, "garda-reset-ips tidak menjawab dalam 30 detik"
+
+    def spawn_attack(self, extra):
+        cmd = ["ip", "netns", "exec", NETNS, os.path.join(self.live_dir, "venv", "bin", "python"), "-u",
+               os.path.join(self.live_dir, "dos_attack.py"), "--yes"] + list(extra)
+        proc = subprocess.Popen(cmd, cwd=self.live_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, bufsize=1)
+        q = queue.Queue()
+
+        def pump():
+            for line in proc.stdout:
+                q.put(line)
+            q.put(None)
+        threading.Thread(target=pump, daemon=True).start()
+        proc._garda_q = q
+        return proc
+
+    def read_output(self, proc, timeout):
+        """Baris keluaran yang tersedia (tunggu maks. timeout). None = keluaran habis."""
+        lines = []
+        try:
+            item = proc._garda_q.get(timeout=timeout)
+        except queue.Empty:
+            return lines
+        while True:
+            if item is None:
+                return lines or None
+            lines.append(item)
+            try:
+                item = proc._garda_q.get_nowait()
+            except queue.Empty:
+                return lines
+
+
+# ---------------------------------------------------------------------------
+# Batch
+# ---------------------------------------------------------------------------
+
+class Stop(Exception):
+    """Batch berhenti (alasan sudah dicatat)."""
+
+
+class Batch:
+    def __init__(self, env, args, out_dir, extra):
+        self.env, self.a, self.out_dir, self.extra = env, args, out_dir, list(extra)
+        self.summary = os.path.join(out_dir, "summary.csv")
+        self.last_end = None
+        self.rows = []
+        self._tel_off = None
+        self.expect_duration = DEFAULT_ATTACK_SECONDS
+        if "--duration" in self.extra:
+            try:
+                self.expect_duration = float(self.extra[self.extra.index("--duration") + 1])
+            except (IndexError, ValueError):
+                pass
+
+    # -- kondisi tenang ----------------------------------------------------
+    def conditions(self):
+        """(ok, ringkasan, daftar masalah) untuk kondisi saat ini."""
+        env, problems = self.env, []
+        st = env.status()
+        if not st:
+            return False, "server tidak menjawab", ["server garda-ids tidak menjawab /status"]
+        if st.get("ids_state") in ACTIVE_CASE_STATES:
+            problems.append(f"kasus IDS aktif ({st.get('ids_state')})")
+        if st.get("current_label") != "normal":
+            problems.append(f"label {st.get('current_label')}")
+        if st.get("ips_ignore_active"):
+            problems.append("IGNORE aktif")
+        tel = env.last_telemetry() or {}
+        age = env.now() - (fnum(tel.get("timestamp_unix")) or 0)
+        if age > 10:
+            problems.append(f"telemetri ESP32 terakhir {age:.0f} dtk lalu")
+        # Semua sampel sejak cek sebelumnya, supaya lonjakan singkat tidak terlewat.
+        if self._tel_off is None:
+            self._tel_off = env.offsets()["tel"]
+            new = []
+        else:
+            new, self._tel_off = env.tail_telemetry(self._tel_off)
+        recent = new + [tel]
+        if any(r.get("block_active") is True for r in recent):
+            problems.append("blokir aktif")
+        flow = max((fnum(r.get("flow_pps")) or 0.0) for r in recent)
+        if flow >= 1.0:
+            problems.append(f"trafik penguji {flow:.1f} pps")
+        nft = env.nft_blocked()
+        if nft is None:
+            problems.append("set nft blocked_attackers tidak terbaca")
+        elif nft and "blokir aktif" not in problems:
+            problems.append("blokir aktif")
+        socks = env.leftover_sockets()
+        if socks is None:
+            problems.append("koneksi namespace penguji tidak terbaca")
+        elif socks:
+            problems.append(f"{socks} sisa koneksi TCP penguji")
+        if self.last_end is not None:
+            since = env.now() - self.last_end
+            if since < self.a.gap:
+                problems.append(f"jeda sejak serangan terakhir {since:.0f}/{self.a.gap:g} dtk")
+        return not problems, ", ".join(problems) or "tenang", problems
+
+    def wait_quiet(self, quiet, max_wait, label):
+        env = self.env
+        t0 = env.now()
+        calm_since = None
+        last_print = -1e9
+        while True:
+            ok, text, _ = self.conditions()
+            now = env.now()
+            if ok:
+                calm_since = calm_since if calm_since is not None else now
+                if now - calm_since >= quiet:
+                    env.say(f"{label}: kondisi tenang {quiet:g} dtk berturut-turut.")
+                    return True
+                text = f"tenang {now - calm_since:.0f}/{quiet:g} dtk"
+            else:
+                calm_since = None
+            if now - t0 > max_wait:
+                env.say(f"{label}: kondisi belum tenang setelah {max_wait / 60:.0f} menit ({text}).")
+                return False
+            if now - last_print >= 15:
+                env.say(f"{label}: menunggu ({text})")
+                last_print = now
+            env.sleep(self.a.poll)
+
+    def wait_ids_normal(self, timeout):
+        """Tunggu satu saat IDS NORMAL dengan K=0 (noise membuat K sesekali 1)."""
+        env = self.env
+        t0 = env.now()
+        while True:
+            st = env.status() or {}
+            if st.get("ids_state") == "NORMAL" and not int(st.get("attack_counter") or 0):
+                return True
+            if env.now() - t0 >= timeout:
+                return False
+            env.sleep(0.5)
+
+    # -- reset -------------------------------------------------------------
+    def reset(self, n):
+        env = self.env
+        for attempt in range(1, self.a.reset_tries + 1):
+            self.wait_ids_normal(20)        # server menolak reset bila IDS tidak NORMAL
+            rc, out = env.run_reset(f"repeat_runs_{os.path.basename(self.out_dir)}_run{n:02d}")
+            if rc == 0:
+                env.say(f"Run {n}: garda-reset-ips berhasil (percobaan {attempt}).")
+                return attempt, None
+            last = out.splitlines()[-1] if out else f"kode {rc}"
+            env.say(f"Run {n}: reset ditolak (percobaan {attempt}/{self.a.reset_tries}): {last}")
+            if attempt < self.a.reset_tries:
+                env.sleep(self.a.reset_delay)
+        return self.a.reset_tries, f"garda-reset-ips gagal {self.a.reset_tries}x ({last})"
+
+    def verify_after_reset(self):
+        st = self.env.status() or {}
+        blk = st.get("ips_block") or {}
+        nxt = fnum(blk.get("next_block_seconds"))
+        strike = int(fnum(blk.get("offender_strike")) or 0)
+        if nxt != self.a.expect_block:
+            return f"blokir berikutnya {blk.get('next_block_seconds')} dtk, bukan {self.a.expect_block} dtk"
+        if strike:
+            return f"riwayat pelanggaran masih {strike}"
+        if self.env.nft_blocked() is not False:
+            return "IP penguji masih ada di set blokir"
+        return None
+
+    # -- serangan ----------------------------------------------------------
+    def attack(self, n, log_path):
+        env = self.env
+        proc = env.spawn_attack(self.extra)
+        run_id, interrupted, rc, t_int, killed = None, False, None, None, False
+        deadline = env.now() + self.expect_duration + 90
+        with open(log_path, "w", encoding="utf-8") as log:
+            while True:
+                try:
+                    lines = env.read_output(proc, 0.5)
+                    if lines is None:
+                        break
+                    for line in lines:
+                        log.write(line)
+                        env.write_raw(line)
+                        m = re.search(r"Run ID\s*:\s*(\S+)", line)
+                        if m and not run_id:
+                            run_id = m.group(1)
+                    if env.now() > deadline and not interrupted:
+                        env.say(f"Run {n}: dos_attack.py melewati batas waktu; dihentikan dengan rapi.")
+                        interrupted, t_int = True, env.now()
+                        proc.send_signal(signal.SIGINT)
+                    if interrupted and not killed and env.now() - t_int > 40:
+                        env.say(f"Run {n}: dos_attack.py tidak berhenti dalam 40 detik; dipaksa berhenti.")
+                        killed = True
+                        proc.terminate()
+                except KeyboardInterrupt:
+                    if not interrupted:
+                        interrupted, t_int = True, env.now()
+                        env.say(f"Run {n}: Ctrl+C. Menunggu dos_attack.py berhenti dan mengembalikan label normal...")
+                        try:
+                            proc.send_signal(signal.SIGINT)
+                        except OSError:
+                            pass
+        try:
+            rc = proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            rc = proc.wait(timeout=10)
+        return run_id, interrupted, rc
+
+    # -- satu siklus -------------------------------------------------------
+    def cycle(self, n):
+        env, a = self.env, self.a
+        row = {"no": n}
+        off = env.offsets()
+        env.say(f"=== Run {n}/{a.runs} ===")
+        if not self.wait_quiet(a.quiet, a.max_wait, f"Run {n}"):
+            row.update(sah="tidak", alasan="dibatalkan: kondisi tidak tenang, tidak ada serangan")
+            self.record(row)
+            raise Stop(row["alasan"])
+        tries, err = self.reset(n)
+        row["reset_percobaan"] = tries
+        if err is None:
+            err = self.verify_after_reset()
+        if err:
+            row.update(sah="tidak", alasan=f"dibatalkan: {err}; tidak ada serangan")
+            self.record(row)
+            raise Stop(row["alasan"])
+        # Reset tidak membuat trafik; cek ulang singkat sebelum menyerang.
+        if not self.wait_quiet(a.settle, 120, f"Run {n} (setelah reset)") or self.verify_after_reset():
+            row.update(sah="tidak", alasan="dibatalkan: kondisi berubah setelah reset; tidak ada serangan")
+            self.record(row)
+            raise Stop(row["alasan"])
+        # Mulai tepat saat IDS NORMAL dan K=0, supaya tidak ada curi start.
+        if not self.wait_ids_normal(60):
+            row.update(sah="tidak", alasan="dibatalkan: IDS tidak kembali NORMAL (K=0) dalam 60 dtk; tidak ada serangan")
+            self.record(row)
+            raise Stop(row["alasan"])
+        st = env.status() or {}
+        rule = (st.get("ips_extend_rule") or {}).get("consecutive_samples")
+        log_path = os.path.join(self.out_dir, f"run{n:02d}.log")
+        env.say(f"Run {n}: serangan dimulai (dos_attack.py, parameter bawaan{' + ' + ' '.join(self.extra) if self.extra else ''}).")
+        run_id, interrupted, rc = self.attack(n, log_path)
+        self.last_end = env.now()
+        row.update(run_id=run_id or "", aturan_perpanjangan=rule, log=os.path.basename(log_path))
+        if interrupted:
+            row.update(sah="tidak", alasan="dihentikan sebelum selesai (Ctrl+C / batas waktu)")
+            try:
+                self.fill_from_judge(row, run_id, off, settle=True)
+            except KeyboardInterrupt:
+                pass
+            row["sah"] = "tidak"
+            self.record(row)
+            raise Stop("dihentikan")
+        if rc != 0 or not run_id:
+            row.update(sah="tidak", alasan=f"dos_attack.py gagal (kode {rc})")
+            self.record(row)
+            raise Stop(row["alasan"])
+        self.fill_from_judge(row, run_id, off, settle=True)
+        self.record(row)
+
+    def fill_from_judge(self, row, run_id, off, settle):
+        if not run_id:
+            return
+        env = self.env
+        res = None
+        for _ in range(10 if settle else 1):
+            env.sleep(1.0)
+            res = judge_run(run_id, env.events_since(off), env.telemetry_since(off), env.run_meta(run_id),
+                            expect_duration=self.expect_duration, expect_block=self.a.expect_block)
+            if res["end"] is not None:
+                break
+        reasons = list(res["reasons"])
+        if row.get("alasan"):
+            reasons.insert(0, row["alasan"])
+        row.update(
+            mulai=hhmmss(res["start"]), selesai=hhmmss(res["end"]), durasi_s=res.get("duration_s"),
+            sah="ya" if res["valid"] and not row.get("alasan") else "tidak",
+            alasan="; ".join(reasons), tenang_sebelum_s=res.get("quiet_before_s"),
+            esp32_tenang_sebelum_s=res.get("esp32_quiet_before_s"), k_saat_mulai=res.get("k_at_start"),
+            ml_dos_pertama_s=res.get("first_ml_s"), terkonfirmasi_s=res.get("confirmed_s"),
+            auto_block_s=res.get("auto_block_s"), pelanggaran_ke=res.get("strike"),
+            blokir_s=res.get("block_s"), jalur_blokir=res.get("path"))
+
+    def record(self, row):
+        self.rows.append(row)
+        with open(self.summary, "a", encoding="utf-8", newline="") as f:
+            csv.DictWriter(f, fieldnames=SUMMARY_FIELDS).writerow({k: row.get(k, "") for k in SUMMARY_FIELDS})
+        ok = row.get("sah") == "ya"
+        self.env.say(f"Run {row['no']}: {'SAH' if ok else 'TIDAK SAH'} {row.get('run_id') or ''}"
+                     + ("" if ok else f" ({row.get('alasan')})"))
+
+    def run(self):
+        with open(self.summary, "x", encoding="utf-8", newline="") as f:
+            csv.DictWriter(f, fieldnames=SUMMARY_FIELDS).writeheader()
+        self.last_end = self.env.last_attack_end()
+        stopped = None
+        try:
+            for n in range(1, self.a.runs + 1):
+                self.cycle(n)
+                if self.a.sah and sum(1 for r in self.rows if r.get("sah") == "ya") >= self.a.sah:
+                    self.env.say(f"Target {self.a.sah} run sah tercapai.")
+                    break
+        except Stop as exc:
+            stopped = str(exc)
+        except KeyboardInterrupt:
+            stopped = "Ctrl+C saat menunggu (tidak ada serangan yang sedang berjalan)"
+        sah = sum(1 for r in self.rows if r.get("sah") == "ya")
+        if stopped is None and self.a.sah and sah < self.a.sah:
+            stopped = f"target {self.a.sah} run sah belum tercapai setelah {self.a.runs} run"
+        self.env.say(f"Selesai: {sah} sah dari {len([r for r in self.rows if r.get('run_id')])} run yang dijalankan"
+                     + (f"; batch berhenti: {stopped}" if stopped else "") + f". Ringkasan: {self.summary}")
+        return 0 if stopped is None else 1
+
+
+# ---------------------------------------------------------------------------
+# Audit run yang sudah ada (hanya baca)
+# ---------------------------------------------------------------------------
+
+def read_jsonl_window(path, lo, hi, must=None):
+    out = []
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if must and must not in line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            t = fnum(d.get("timestamp_unix"))
+            if t is not None and lo <= t <= hi:
+                out.append(d)
+    return out
+
+
+def audit(args):
+    day = datetime.strptime(args.date, "%Y-%m-%d").replace(tzinfo=TZ_LOCAL)
+    lo, hi = day.timestamp(), (day + timedelta(days=1)).timestamp()
+    events = read_jsonl_window(os.path.join(LOG_DIR, "events.jsonl"), lo - 600, hi + 3600)
+    tel = read_jsonl_window(os.path.join(LOG_DIR, "telemetry.jsonl"), lo - 600, hi + 3600)
+    runs = [e for e in events if e.get("event_name") == "LABEL_CHANGED" and e.get("label") == "dos"
+            and e.get("run_id") and lo <= float(e["timestamp_unix"]) < hi]
+    rows = []
+    for k, e in enumerate(runs):
+        rid = e["run_id"]
+        meta = PiEnv().run_meta(rid)
+        res = judge_run(rid, events, tel, meta, expect_duration=args.expect_duration,
+                        expect_block=args.expect_block)
+        rows.append({"no": k + 1, "run_id": rid, "mulai": hhmmss(res["start"]), "selesai": hhmmss(res["end"]),
+                     "durasi_s": res.get("duration_s"), "sah": "ya" if res["valid"] else "tidak",
+                     "alasan": "; ".join(res["reasons"]), "tenang_sebelum_s": res.get("quiet_before_s"),
+                     "esp32_tenang_sebelum_s": res.get("esp32_quiet_before_s"), "k_saat_mulai": res.get("k_at_start"),
+                     "ml_dos_pertama_s": res.get("first_ml_s"), "terkonfirmasi_s": res.get("confirmed_s"),
+                     "auto_block_s": res.get("auto_block_s"), "pelanggaran_ke": res.get("strike"),
+                     "blokir_s": res.get("block_s"), "jalur_blokir": res.get("path")})
+    for r in rows:
+        print(f"{r['no']:>2}. {r['run_id']}  {r['mulai']}  {'SAH  ' if r['sah'] == 'ya' else 'TIDAK'}  "
+              f"konfirmasi {r['terkonfirmasi_s']} dtk, blokir {r['auto_block_s']} dtk "
+              f"(ke-{r['pelanggaran_ke']}, {r['blokir_s']} dtk, {r['jalur_blokir']}), "
+              f"tenang {r['tenang_sebelum_s']} dtk" + (f"\n      alasan: {r['alasan']}" if r["alasan"] else ""))
+    print(f"\n{sum(1 for r in rows if r['sah'] == 'ya')} dari {len(rows)} run sah sebagai pengulangan bersih.")
+    if args.out:
+        with open(args.out, "x", encoding="utf-8", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=SUMMARY_FIELDS)
+            w.writeheader()
+            for r in rows:
+                w.writerow({k: r.get(k, "") for k in SUMMARY_FIELDS})
+        print(f"Tersimpan: {args.out}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def parse_args(argv):
+    if "--" in argv:
+        i = argv.index("--")
+        argv, extra = argv[:i], argv[i + 1:]
+    else:
+        extra = []
+    p = argparse.ArgumentParser(description="Ulangi run DoS GARDA dari kondisi awal yang sama.")
+    p.add_argument("--runs", type=int, default=10, help="jumlah run (bawaan 10)")
+    p.add_argument("--sah", type=int, default=0,
+                   help="berhenti setelah N run sah; --runs menjadi batas maksimum (bawaan: tidak dipakai)")
+    p.add_argument("--quiet", type=float, default=60, help="detik tenang berturut-turut sebelum run (bawaan 60)")
+    p.add_argument("--gap", type=float, default=120, help="jeda minimal sejak serangan sebelumnya (bawaan 120)")
+    p.add_argument("--max-wait", type=float, default=900, help="batas menunggu tenang per run, detik (bawaan 900)")
+    p.add_argument("--settle", type=float, default=5, help="cek ulang tenang setelah reset, detik (bawaan 5)")
+    p.add_argument("--reset-tries", type=int, default=6, help="percobaan garda-reset-ips (bawaan 6)")
+    p.add_argument("--reset-delay", type=float, default=10, help="jeda antar percobaan reset (bawaan 10)")
+    p.add_argument("--expect-block", type=float, default=60, help="blokir pertama yang diharapkan (bawaan 60)")
+    p.add_argument("--expect-duration", type=float, default=DEFAULT_ATTACK_SECONDS,
+                   help="durasi serangan yang diharapkan untuk --audit (bawaan 80)")
+    p.add_argument("--poll", type=float, default=2, help=argparse.SUPPRESS)
+    p.add_argument("--out-dir", default="", help="folder hasil (baru); bawaan ~/ids_server/batches/<waktu>")
+    p.add_argument("--yes", "-y", action="store_true", help="tanpa menekan ENTER")
+    p.add_argument("--check", action="store_true", help="tampilkan kondisi sekarang lalu keluar")
+    p.add_argument("--audit", action="store_true", help="nilai run yang sudah ada (hanya baca)")
+    p.add_argument("--date", default=datetime.now(TZ_LOCAL).strftime("%Y-%m-%d"), help="tanggal untuk --audit")
+    p.add_argument("--out", default="", help="--audit: simpan tabel ke CSV baru")
+    a = p.parse_args(argv)
+    if a.runs < 1 or a.runs > 100:
+        p.error("--runs harus 1..100")
+    if a.sah < 0 or a.sah > a.runs:
+        p.error("--sah harus 0..--runs (contoh: --sah 10 --runs 15)")
+    if a.reset_tries < 1:
+        p.error("--reset-tries minimal 1")
+    return a, extra
+
+
+def owner_ids():
+    try:
+        return int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
+    except (KeyError, ValueError):
+        return None
+
+
+def main(argv=None, env=None):
+    args, extra = parse_args(sys.argv[1:] if argv is None else argv)
+    if args.audit:
+        return audit(args)
+    env = env or PiEnv()
+    if env.__class__ is PiEnv:
+        if os.geteuid() != 0:
+            sys.exit("Jalankan dengan sudo (dos_attack.py berjalan di namespace ids-attacker).")
+        for path in (RESET_BIN, os.path.join(LIVE_DIR, "dos_attack.py"),
+                     os.path.join(LIVE_DIR, "venv", "bin", "python")):
+            if not os.path.exists(path):
+                sys.exit(f"Tidak ada {path}")
+        if not ESP32_IP:
+            sys.exit("GARDA_ESP32_IP belum diatur di garda.env")
+    batch_probe = Batch(env, args, "", extra)
+    ok, text, problems = batch_probe.conditions()
+    st = env.status() or {}
+    blk = st.get("ips_block") or {}
+    if args.check:
+        print(f"Kondisi sekarang: {'TENANG' if ok else 'BELUM TENANG'} ({text})")
+        print(f"Riwayat pelanggaran: ke-{blk.get('offender_strike')}, blokir berikutnya "
+              f"{blk.get('next_block_seconds')} dtk (reset otomatis sebelum tiap run)")
+        return 0 if ok else 1
+    if "server garda-ids tidak menjawab /status" in problems:
+        sys.exit("Server garda-ids tidak menjawab /status. Batal.")
+    for p in problems:
+        if "tidak terbaca" in p:
+            sys.exit(f"Tidak bisa memeriksa kondisi: {p}. Batal.")
+    batches_dir = os.path.join(LIVE_DIR, "batches")
+    out_dir = args.out_dir or os.path.join(batches_dir, datetime.now(TZ_LOCAL).strftime("%Y%m%d-%H%M%S"))
+    if os.path.exists(out_dir):
+        sys.exit(f"Folder hasil sudah ada: {out_dir}")
+    per_run = max(args.gap, args.quiet) + DEFAULT_ATTACK_SECONDS + 30
+    print("=" * 65)
+    print(" GARDA · pengulangan run DoS")
+    print("=" * 65)
+    print(f" Jumlah run      : {args.runs}" + (f" (berhenti setelah {args.sah} run sah)" if args.sah else ""))
+    print(f" Serangan        : dos_attack.py parameter bawaan{(' + ' + ' '.join(extra)) if extra else ''}")
+    print(f" Sebelum tiap run: tenang {args.quiet:g} dtk, jeda >= {args.gap:g} dtk, lalu garda-reset-ips")
+    print(f"                   (serangan dibatalkan bila blokir berikutnya bukan {args.expect_block:g} dtk)")
+    print(f" Perkiraan waktu : ~{args.runs * per_run / 60:.0f} menit")
+    print(f" Kondisi sekarang: {text}")
+    print(f" Hasil           : {out_dir}/summary.csv")
+    print(" Ctrl+C kapan saja untuk berhenti dengan aman.")
+    print("=" * 65)
+    if not args.yes:
+        try:
+            input("Tekan ENTER untuk mulai...")
+        except (KeyboardInterrupt, EOFError):
+            print("\nBatal.")
+            return 1
+    new_parent = not args.out_dir and not os.path.isdir(batches_dir)
+    os.makedirs(out_dir)
+    batch = Batch(env, args, out_dir, extra)
+    try:
+        rc = batch.run()
+    finally:
+        ids = owner_ids()
+        if ids:
+            for root, dirs, files in os.walk(out_dir):
+                for name in [root] + [os.path.join(root, x) for x in files]:
+                    try:
+                        os.chown(name, *ids)
+                    except OSError:
+                        pass
+            if new_parent:
+                try:
+                    os.chown(batches_dir, *ids)
+                except OSError:
+                    pass
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -414,7 +414,9 @@ def analyze(args):
         exts = []
         if iv:
             for x in by_name.get("BLOCK_EXTENDED", []):
-                if iv["start"] <= x["_t"] <= iv["end"] and (block_case is None or x.get("case_id") == block_case):
+                # Hanya sampai run berikutnya mulai: perpanjangan setelah itu milik run berikutnya.
+                if (iv["start"] <= x["_t"] <= iv["end"] and s <= x["_t"] < nxt
+                        and (block_case is None or x.get("case_id") == block_case)):
                     exts.append({"time": fmt_t(x["_t"], tz), "t_rel_s": rnd(x["_t"] - s),
                                  "after_attack_end_s": rnd(x["_t"] - e_),
                                  "dropped_pps": fnum(x.get("dropped_pps")),
@@ -433,7 +435,7 @@ def analyze(args):
         bursts = []
         if iv:
             for r in tel:
-                if r["_t"] <= e_ + 2.0 or r["_t"] > iv["end"]:
+                if r["_t"] <= e_ + 2.0 or r["_t"] > iv["end"] or r["_t"] >= nxt:
                     continue
                 d = fnum(r.get("dropped_pps"))
                 if d is None or d < args.flow_min_pps:
@@ -450,6 +452,10 @@ def analyze(args):
             notes.append(
                 f"Ada {len(bursts)} lonjakan paket dibuang >= {args.flow_min_pps:g} pps setelah serangan berhenti "
                 f"(umur blokir: {', '.join(str(b['block_age_s']) for b in bursts)} dtk); kemungkinan retransmisi TCP.")
+        if iv and k + 1 < len(runs) and iv["end"] > nxt:
+            notes.append(
+                f"Run berikutnya ({runs[k + 1]['run_id']}) dimulai {rnd(nxt - e_)} dtk setelah serangan ini berhenti, "
+                "saat blokir masih aktif; perpanjangan dan paket dibuang setelah itu dihitung untuk run berikutnya.")
         tele = first_ev("TELEGRAM_ALERT_SENT", s, nxt, case) if case else None
         rec = first_ev("RECOVERY_COMPLETE", t_conf or s, nxt, case) if case else None
         held = [x for x in by_name.get("DOS_CONFIRM_HELD", []) if s <= x["_t"] <= e_]

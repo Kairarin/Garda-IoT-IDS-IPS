@@ -39,22 +39,24 @@ def ev(t, name, case=None, **kw):
     return d
 
 
-def build(tmp, with_block_field=True):
+def build(tmp, with_block_field=True, with_run_c=False):
     tel, evs = [], []
     A0, A1, A_BLK, A_EXP = T, T + 80.9, T + 17.0, T + 158.5
     B0, B1, B_BLK, B_EXP = T + 180.0, T + 260.3, T + 186.3, T + 939.0
+    C0, C1 = (T + 500.0, T + 580.9) if with_run_c else (None, None)   # run C saat blokir B masih aktif
     t = T - 700.0
     i = 0
     while t < T + 960.0:
         in_a = A0 <= t <= A1
         in_b = B0 <= t <= B1
-        label = "dos" if (in_a or in_b) else "normal"
+        in_c = with_run_c and C0 <= t <= C1
+        label = "dos" if (in_a or in_b or in_c) else "normal"
         blocked = (A_BLK <= t < A_EXP) or (B_BLK <= t < B_EXP)
         pps, rf, xgb, drop = 1.8, "normal", "normal", 0.0
         if label == "normal" and not blocked and i % 10 == 0:
             rf = xgb = "dos"                       # noise: FPR 10 %
-        if in_a or in_b:
-            start = A0 if in_a else B0
+        if in_a or in_b or in_c:
+            start = A0 if in_a else (B0 if in_b else C0)
             if t - start < 1.0:
                 pps = 2.0                          # onset: belum terdeteksi
             elif not blocked:
@@ -103,6 +105,13 @@ def build(tmp, with_block_field=True):
         ev(B_EXP, "BLOCK_EXPIRED", "C2", reason="nftables_timeout_elapsed", observed_block_duration_seconds=752.7),
         ev(T + 300.0, "STATE_TRANSITION", "C9", from_state="NORMAL", to_state="UNDER MONITORING"),
     ]
+    if with_run_c:
+        evs += [
+            ev(C0, "LABEL_CHANGED", label="dos", previous_label="normal", run_id="RUN-C", scenario="flood-15t-10ms"),
+            ev(C0 + 10.0, "BLOCK_EXTENDED", "C2", dropped_pps=14.8, block_age_seconds=323.7, new_timeout_seconds=600),
+            ev(C0 + 40.0, "BLOCK_EXTENDED", "C2", dropped_pps=14.8, block_age_seconds=353.7, new_timeout_seconds=600),
+            ev(C1, "LABEL_CHANGED", label="normal", previous_label="dos", run_id="RUN-C"),
+        ]
     evs.sort(key=lambda e: e["timestamp_unix"])
     data = os.path.join(tmp, "data")
     os.makedirs(data, exist_ok=True)
@@ -232,6 +241,20 @@ def main():
         check(same >= len(pr) - 4, f"fase dari event = fase dari telemetri (beda {len(pr) - same} sampel di tepi)")
         r3a = {r["run_id"]: r for r in r3["runs"]}
         check(r3a["RUN-B"]["auto_block"]["path"] == "repeat_memory", "data lama: jalur blokir tetap terbaca")
+        # Run C dimulai saat blokir run B masih aktif (pola 22-12-2026 10:47-10:57).
+        tmp4 = os.path.join(tmp, "overlap")
+        data4, _ = build(tmp4, with_run_c=True)
+        out4 = os.path.join(tmp, "out4")
+        gps.main(["--telemetry", os.path.join(data4, "telemetry.jsonl"), "--events", os.path.join(data4, "events.jsonl"),
+                  "--out", out4])
+        r4 = {r["run_id"]: r for r in json.load(open(os.path.join(out4, "runs_summary.json"), encoding="utf-8"))["runs"]}
+        check(set(r4) == {"RUN-A", "RUN-B", "RUN-C"}, "tumpang tindih: tiga run ditemukan")
+        check(r4["RUN-B"]["post_attack_extensions"] == 1 and len(r4["RUN-B"]["post_attack_drop_bursts"]) == 1,
+              "run B: perpanjangan karena run C tidak dihitung sebagai retransmisi run B")
+        check(any("Run berikutnya (RUN-C)" in n for n in r4["RUN-B"]["notes"]), "run B: catatan run berikutnya mulai saat blokir aktif")
+        check(r4["RUN-C"]["started_while_blocked"] is True and r4["RUN-C"]["confirmed"] is None
+              and len(r4["RUN-C"]["block_extended_events"]) == 2 and r4["RUN-C"]["post_attack_extensions"] == 0,
+              "run C: mulai saat diblokir, 2 perpanjangan selama serangannya sendiri")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("SEMUA LULUS" if not FAIL else f"{len(FAIL)} GAGAL")

@@ -101,6 +101,7 @@ Decoder: sibling baru `xai_top=(\S+)`. Diverifikasi dengan `wazuh-logtest` memak
 | `tests/test_telegram_format.py` | format pesan baru + kompatibilitas event lama | lulus |
 | `tests/test_watchdog_extend.py` | watchdog asli dengan counter nft tiruan: serangan terus-menerus tetap diperpanjang, lonjakan 1 sampel diabaikan, pola run 22-12 tidak lagi memperpanjang, ablasi `=1` | lulus |
 | `tests/test_phase_split.py` | pemisah fase dengan data buatan (2 run, jalur ambang + memori pelaku, retransmisi, data lama tanpa `block_active`, folder keluaran aman) | lulus |
+| `tests/test_repeat_runs.py` | `garda-repeat-runs` dengan Pi tiruan (noise ML, retransmisi, sisa koneksi, blokir 600 dtk, reset ditolak, Ctrl+C saat menunggu/serangan, `--sah`, `--audit` = hasil batch) dan aturan sah pada pola 9 run 22-12-2026 | lulus |
 | `tests/test_server_e2e.py` | server.py utuh di sandbox Pi (model asli, nft tiruan, semua jalur tulis ke folder sementara): XAI, MITRE, tangga, `/setlabel`, `/status`, keamanan `/ips/reset` (401/403/409), kolom CSV tidak berubah | lulus |
 
 Data riset (`events.jsonl`, telemetri, CSV, `ids_alerts.log`) tidak disentuh oleh uji.
@@ -127,9 +128,32 @@ python3 analysis/garda_phase_split.py --date 2026-12-22 \
 
 Untuk data latih kelas serangan yang penuh 80 detik, rekam run dengan IPS dimatikan (`GARDA_IPS_ENABLED=0`) atau gunakan IGNORE.
 
+Bila run berikutnya dimulai saat blokir run sebelumnya masih aktif, perpanjangan blokir dan paket dibuang setelah run berikutnya mulai dihitung untuk run berikutnya (bukan sebagai retransmisi run sebelumnya), dan ringkasan memberi catatan.
+
+### Mengulang run dari kondisi awal yang sama: `garda-repeat-runs`
+
+Pada 22-12-2026 hanya 3 dari 9 run yang bersih: run lain dimulai saat IP penguji masih diblokir (tidak ada deteksi), tanpa reset (blokir ke-2 600 detik lewat memori pelaku), atau tepat saat retransmisi TCP run sebelumnya sampai ke ESP32 (K=1 saat mulai). `deploy/scripts/garda-repeat-runs` (dipasang di `/usr/local/bin`) mengulang run secara otomatis:
+
+1. Tunggu tenang selama `--quiet` detik berturut-turut (bawaan 60) dan minimal `--gap` detik sejak serangan sebelumnya (bawaan 120): tidak ada kasus IDS aktif, label `normal`, tidak ada blokir (telemetri + set nft), tidak ada trafik penguji (semua sampel telemetri diperiksa, bukan hanya yang terakhir), dan tidak ada sisa koneksi TCP penguji ke ESP32 di namespace `ids-attacker` (selain TIME-WAIT). Noise ML membuat IDS sesekali `UNDER MONITORING` dengan K=1 tanpa serangan (~14 % sampel), jadi kondisi itu tidak dianggap tidak tenang.
+2. `garda-reset-ips` (diulang bila ditolak, bawaan 6x tiap 10 detik). Tidak menyerang bila reset gagal, riwayat pelanggaran tidak 0, atau blokir berikutnya bukan `--expect-block` (60) detik.
+3. Mulai tepat saat IDS `NORMAL` dengan K=0, lalu jalankan `dos_attack.py --yes` dengan parameter bawaan (argumen setelah `--` diteruskan).
+4. Nilai run dan tulis satu baris ke `summary.csv`. Ctrl+C saat menunggu: berhenti tanpa menyerang. Ctrl+C saat serangan: `dos_attack.py` berhenti dengan rapi (label kembali `normal`), run dicatat tidak sah, batch selesai.
+
+Run **sah** bila semua terpenuhi: serangan penuh (≥ durasi − 2 detik) dengan label otomatis; saat mulai tidak ada kasus IDS aktif, tidak ada blokir, tidak ada paket penguji yang sampai ke ESP32 dalam 10 detik terakhir dan tidak ada paket penguji sama sekali dalam 5 detik terakhir; K tidak "curi start" (K>0 saat mulai boleh asal kembali 0 sebelum konfirmasi); ada `DOS_CONFIRMED` dan `AUTO_BLOCK` pelanggaran ke-1, 60 detik, lewat jalur ambang (`ips_counter` ≥ 20); tidak ada reset, unblock, IGNORE/override, atau restart server selama run. Aturan yang sama dipakai `--audit` untuk run lama.
+
+```bash
+sudo garda-repeat-runs                       # 10 run (~4-5 menit per run)
+sudo garda-repeat-runs --sah 10 --runs 15    # ulangi sampai 10 run sah, maksimal 15
+sudo garda-repeat-runs --check               # cek kondisi sekarang saja
+garda-repeat-runs --audit --date 2026-12-22 --out ~/garda-analysis/audit-2026-12-22.csv
+```
+
+Skrip tidak mengubah layanan, nftables, atau konfigurasi; ia hanya membaca status/log dan memanggil `garda-reset-ips` serta `dos_attack.py`, sama seperti langkah manual. Pada 22-12-2026 pukul 10:31 aturan perpanjangan 2 sampel mulai berlaku: durasi blokir run sebelum jam itu (run 10:01) tidak sebanding dengan run sesudahnya, sedangkan waktu deteksi dan Auto Block tetap sebanding.
+
 ## 8. Rollback
 
 - Pi: `sudo bash /var/backups/garda-fitur123-pi-<waktu>/rollback.sh`
 - Wazuh rules/decoder: `sudo bash /var/backups/garda-fitur123-wazuh-<waktu>/rollback.sh`
 - Dashboard: `sudo /var/backups/garda-dashboard-<waktu>/rollback.sh`
+- `garda-repeat-runs`: file baru, hapus dengan `sudo rm /usr/local/bin/garda-repeat-runs`
 - Aturan perpanjangan 2 sampel: `sudo bash /var/backups/garda-extend-rule-pi-<waktu>/rollback.sh` (atau set `GARDA_BLOCK_EXTEND_SAMPLES=1` lalu restart garda-ids)

@@ -65,7 +65,7 @@ ok "Python server: $PY"
 
 for f in edge-server/server.py edge-server/garda_observability.py edge-server/dos_attack.py \
          edge-server/garda_xai.py edge-server/garda_offenders.py deploy/scripts/garda-reset-ips \
-         alerting/telegram_webhook.py alerting/ids_alert.py; do
+         deploy/scripts/garda-repeat-runs alerting/telegram_webhook.py alerting/ids_alert.py; do
   "$PY" -m py_compile "$REPO/$f" || die "Syntax error di $f"
 done
 ok "Semua file Python lolos pemeriksaan syntax"
@@ -95,6 +95,7 @@ backup() {  # backup <path>  (file atau folder; dicatat walau tidak ada)
 }
 for p in "$LIVE_DIR/server.py" "$LIVE_DIR/garda_observability.py" "$LIVE_DIR/dos_attack.py" \
          "$LIVE_DIR/garda_xai.py" "$LIVE_DIR/garda_offenders.py" /usr/local/bin/garda-reset-ips \
+         /usr/local/bin/garda-repeat-runs \
          "$LIVE_DIR/dashboard.html" /opt/garda-iot /usr/local/bin/telegram_webhook.py \
          /var/ossec/active-response/bin/ids_alert.py /etc/systemd/system/telegram-webhook.service \
          /etc/systemd/system/garda-ids.service /etc/systemd/system/garda-net.service \
@@ -212,6 +213,7 @@ if [ -d /var/ossec/active-response/bin ]; then
 fi
 install -m 755 "$REPO/deploy/scripts/garda-monitor" /usr/local/bin/garda-monitor
 install -m 755 "$REPO/deploy/scripts/garda-reset-ips" /usr/local/bin/garda-reset-ips
+install -m 755 "$REPO/deploy/scripts/garda-repeat-runs" /usr/local/bin/garda-repeat-runs
 
 # Folder log/state: milik user server, root (controller) tetap bisa menulis.
 install -d -o "$GARDA_USER" -g "$GARDA_USER" -m 2775 /var/log/garda-iot /var/log/garda-iot/cases /var/lib/garda-iot
@@ -310,6 +312,7 @@ cat <<DONE
  Uji serangan           : cd $LIVE_DIR && sudo ip netns exec ids-attacker $PY dos_attack.py
  Uji putus-sambung      : ... dos_attack.py --pulse 15:10 --duration 120
  Reset riwayat pelaku   : garda-reset-ips   (antar-run eksperimen; cek: garda-reset-ips --status)
+ Ulangi run bersih      : sudo garda-repeat-runs   (10 run; --sah 10 --runs 15; nilai run lama: --audit)
  Status service         : systemctl status garda-ids telegram-webhook garda-net
  ROLLBACK               : sudo bash $BACKUP/rollback.sh
 ==================================================================

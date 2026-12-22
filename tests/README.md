@@ -15,6 +15,7 @@ $PY tests/test_telegram_format.py alerting/telegram_webhook.py tests/xai_sample.
 $PY tests/test_server_e2e.py edge-server ~/ids_server     # server.py utuh di sandbox (Flask test client)
 $PY tests/test_watchdog_extend.py edge-server/server.py   # aturan perpanjangan blokir 2 sampel berturut-turut
 python3 tests/test_phase_split.py analysis                  # pemisah fase dataset (data buatan)
+python3 tests/test_repeat_runs.py deploy/scripts/garda-repeat-runs   # pengulangan run dengan Pi tiruan
 ```
 
 `tests/samples/` berisi event hasil `test_server_e2e.py` (sandbox, bukan data riset);

@@ -1287,6 +1287,9 @@ def spec_threat():
 # 8) Laporan & Log: tombol masuk (bar di atas dashboard v3 + panel besar)
 # ======================================================================
 PI_REPORTS_URL = os.environ.get("GARDA_PI_REPORTS_URL", "http://100.67.145.12:5080/")
+# Halaman unduh di DALAM Wazuh (plugin wazuh/plugin/gardaReports): alamat relatif,
+# jadi jalan di https://localhost:8443 maupun https://100.95.135.96.
+WZ_REPORTS_URL = "/api/garda-reports/"
 DISCOVER = "/app/data-explorer/discover#/view/"
 REPORTS_DASH = "/app/dashboards#/view/garda-reports-dashboard"
 REPORTING = "/app/reports-dashboards#/"
@@ -1395,11 +1398,11 @@ def spec_launcher():
 # Markdown, bukan Vega: OSD Wazuh menolak href di Vega ("External URLs are not
 # enabled") kecuali vis_type_vega.enableExternalUrls dinyalakan. Panel Markdown
 # selalu bisa diklik tanpa mengubah konfigurasi dashboard.
-def md_vis(id_, title, text, font=12):
+def md_vis(id_, title, text, font=12, new_tab=False):
     return {"id": id_, "type": "visualization", "attributes": {
         "title": title,
         "visState": json.dumps({"title": title, "type": "markdown", "aggs": [],
-                                "params": {"markdown": text, "openLinksInNewTab": True, "fontSize": font}},
+                                "params": {"markdown": text, "openLinksInNewTab": new_tab, "fontSize": font}},
                                ensure_ascii=False),
         "uiStateJSON": "{}", "description": "", "version": 1,
         "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps({"query": {"query": "", "language": "kuery"}, "filter": []})}},
@@ -1407,21 +1410,21 @@ def md_vis(id_, title, text, font=12):
 
 
 def md_launchbar():
-    links = [("⬇ Semua pilihan unduh", REPORTS_DASH)] + [
-        (lab, url) for lab, url in (("Shift 8 jam", PI_REPORTS_URL + "?tpl=shift"),
-                                    ("Harian", PI_REPORTS_URL + "?tpl=harian"),
-                                    ("Mingguan", PI_REPORTS_URL + "?tpl=mingguan"),
-                                    ("Bulanan", PI_REPORTS_URL + "?tpl=bulanan"))]
-    return ("**LAPORAN & LOG** — unduh log & laporan SOC: " +
-            " · ".join("**[%s](%s)**" % (a, b) for a, b in links))
+    u = WZ_REPORTS_URL
+    links = [("Shift 8 jam", u + "?tpl=shift"), ("Harian", u + "?tpl=harian"),
+             ("Mingguan", u + "?tpl=mingguan"), ("Bulanan", u + "?tpl=bulanan")]
+    return ("### [⬇ Laporan & Log — unduh](%s)\n" % u +
+            "Cepat: " + " · ".join("[%s](%s)" % (a, b) for a, b in links) +
+            " · [Per kategori (Discover)](%s)" % REPORTS_DASH)
 
 
 def md_launcher():
-    pi = "\n".join("| **[%s](%s)** | %s |" % (a, c, b) for a, b, c in PI_TEMPLATES)
+    pi = "\n".join("| **[%s](%s)** | %s |" % (a, c.replace(PI_REPORTS_URL, WZ_REPORTS_URL), b)
+                   for a, b, c in PI_TEMPLATES)
     wz = "\n".join("| **[%s](%s)** | %s |" % (a, c, b) for a, b, c in WAZUH_SEARCHES)
     return """### ⬇ Unduh dari Raspberry Pi — lengkap, waktu = jam Pi
 CSV + JSONL asli + laporan HTML siap cetak ke PDF + SHA256SUMS. Periode SOC 1·3·6 jam, shift 8·12 jam,
-harian, 7·14 hari, 30 hari; bisa dipecah per jam/shift/hari/minggu. **Hanya bisa dibuka lewat Tailscale.**
+harian, 7·14 hari, 30 hari; bisa dipecah per jam/shift/hari/minggu. Terbuka di Wazuh ini juga.
 
 | Template | Isi |
 |---|---|
@@ -1479,14 +1482,14 @@ def dashboard(panels, id_="garda-soc-dashboard", title="GARDA-IoT · SOC near re
 
 
 LAYOUT = [  # (spec name, vis id, title, x, y, w, h)
-    ("launchbar", "garda-md-launchbar", "GARDA · Laporan & Log (tombol)", 0, 0, 48, 3),
-    ("status", "garda-vega-status", "GARDA · Status langsung", 0, 3, 48, 8),
-    ("telemetry", "garda-vega-telemetry", "GARDA · Telemetri near real-time", 0, 11, 48, 20),
-    ("timeline", "garda-vega-timeline", "GARDA · Timeline insiden", 0, 31, 30, 15),
-    ("counts", "garda-vega-counts", "GARDA · Statistik insiden", 30, 31, 18, 15),
-    ("threat", "garda-vega-threat", "GARDA · Analisis ancaman (XAI + MITRE ATT&CK)", 0, 46, 48, 11),
-    ("incidents", "garda-vega-incidents", "GARDA · Log insiden (tabel)", 0, 57, 48, 15),
-    ("rawtable", "garda-vega-rawtable", "GARDA · Telemetri mentah (tabel)", 0, 72, 48, 14),
+    ("launchbar", "garda-md-launchbar", "GARDA · Laporan & Log (tombol)", 0, 0, 48, 4),
+    ("status", "garda-vega-status", "GARDA · Status langsung", 0, 4, 48, 8),
+    ("telemetry", "garda-vega-telemetry", "GARDA · Telemetri near real-time", 0, 12, 48, 20),
+    ("timeline", "garda-vega-timeline", "GARDA · Timeline insiden", 0, 32, 30, 15),
+    ("counts", "garda-vega-counts", "GARDA · Statistik insiden", 30, 32, 18, 15),
+    ("threat", "garda-vega-threat", "GARDA · Analisis ancaman (XAI + MITRE ATT&CK)", 0, 47, 48, 11),
+    ("incidents", "garda-vega-incidents", "GARDA · Log insiden (tabel)", 0, 58, 48, 15),
+    ("rawtable", "garda-vega-rawtable", "GARDA · Telemetri mentah (tabel)", 0, 73, 48, 14),
 ]
 INCIDENT_QUERY = ("rule.groups:garda_iot and data.event_name:* and not rule.id:100151 and "
                   "not data.event_name:(STATE_TRANSITION or ANOMALY_DETECTED or ANOMALY_CLEARED)")

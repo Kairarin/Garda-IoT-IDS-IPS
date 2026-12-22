@@ -1,5 +1,17 @@
 # Laporan & Log: unduh log GARDA per kategori dan periode
 
+**Cara utama (22 Des): di dalam Wazuh.** Klik **⬇ Laporan & Log — unduh** di atas dashboard
+GARDA-IoT · SOC, atau buka `https://<alamat Wazuh>/api/garda-reports/` (login Wazuh yang sama).
+Pilih periode → pilih isi (laporan ringkas, log keamanan, telemetri, data riset) → Unduh.
+Halaman ini plugin server-only `wazuh/plugin/gardaReports`; server Wazuh mengambil data dari
+layanan laporan di Pi lewat Tailscale. Pasang di VM Wazuh:
+
+```bash
+sudo bash deploy/scripts/deploy_wazuh_reports_plugin.sh      # restart wazuh-dashboard saja, auto-rollback
+```
+
+Setelah upgrade Wazuh, jalankan lagi (versi plugin harus sama dengan versi OpenSearch Dashboards).
+
 Ada dua jalur. Keduanya hanya membaca data; deteksi dan blokir tidak terganggu.
 
 | | Layanan Laporan & Log di Pi (utama) | Wazuh Dashboard (pelengkap) |

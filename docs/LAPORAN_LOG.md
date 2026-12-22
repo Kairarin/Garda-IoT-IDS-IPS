@@ -20,7 +20,7 @@ Ada dua jalur. Keduanya hanya membaca data; deteksi dan blokir tidak terganggu.
 | Sumber | `/var/log/garda-iot/*.jsonl` (+ hasil rotasi) dan dataset CSV | indeks `wazuh-alerts-*` |
 | Jam | jam Raspberry Pi | jam VM Wazuh (pernah tertinggal saat laptop tidur) |
 | Batas | 93 hari per unduhan, 400 bagian | CSV Reporting maks. 10.000 baris |
-| Isi | CSV, JSONL asli, laporan HTML siap cetak, SHA256SUMS | CSV / XLSX dari saved search, PDF dashboard |
+| Isi | CSV, JSONL asli, laporan HTML + PDF A4, SHA256SUMS | CSV / XLSX dari saved search, PDF dashboard |
 | Butuh Wazuh menyala | tidak | ya |
 
 ## 1. Layanan Laporan & Log di Pi
@@ -30,7 +30,7 @@ Ada dua jalur. Keduanya hanya membaca data; deteksi dan blokir tidak terganggu.
 
 **Pecah**: satu paket, per jam, per shift (00/08/16 WIB), per hari (00:00), per minggu (Senin).
 Setiap bagian punya foldernya sendiri dan `laporan.html`; ada juga
-`LAPORAN_SELURUH_PERIODE.html` dan `RINGKASAN_PER_BAGIAN.csv`.
+`LAPORAN_SELURUH_PERIODE.html` + `.pdf` dan `RINGKASAN_PER_BAGIAN.csv`.
 
 **Kategori**
 
@@ -48,10 +48,25 @@ Setiap bagian punya foldernya sendiri dan `laporan.html`; ada juga
 **Template satu klik**: Laporan shift, Laporan harian, Laporan mingguan, Laporan bulanan,
 Paket data riset.
 
-**Isi laporan HTML**: KPI, waktu respons (anomali→konfirmasi, konfirmasi→Telegram/blokir/pulih,
-awal serangan uji→deteksi/blokir), daftar insiden, run uji, ketersediaan telemetri dan jeda,
-tingkat salah tebak ML per sampel, distribusi state, jumlah event, pemetaan MITRE ATT&CK/D3FEND,
-catatan metodologi. Cetak ke PDF dari browser (Ctrl+P).
+**Isi laporan (gaya "R3 Editorial", A4)**:
+1. Sampul: judul sesuai durasi ("Dua puluh empat jam di tepi jaringan."), jam 24 jam kapan DoS
+   terkonfirmasi, tiga angka utama (median deteksi, median blokir, keterkiriman Telegram; periode
+   tanpa serangan menampilkan episode anomali, persen disaring, cakupan telemetri), strip aktivitas
+   per 1 menit s.d. 1 hari (maks. 120 ember, termasuk kotak "tanpa data") dan distribusi state IDS.
+2. Seberapa cepat sistem bereaksi: median tiap waktu respons + titik per insiden/run uji;
+   catatan insiden (maks. 300 baris, sisanya di CSV/JSON).
+3. Lampiran: tabel waktu respons lengkap (n, rata-rata, median, min, maks), ringkasan KPI,
+   ketersediaan telemetri dan jeda, salah tebak ML per sampel, run uji, jumlah event,
+   pemetaan MITRE ATT&CK/D3FEND, catatan metodologi.
+
+**PDF A4** dibuat otomatis di Pi dengan Chromium headless (`laporan.pdf`, atau
+`LAPORAN_SELURUH_PERIODE.pdf` bila dipecah; satu PDF per unduhan supaya ringan, ±2–6 detik).
+Chromium berjalan tanpa jaringan dan memakai font Pi (Linux Libertine O, Noto Sans, Noto Sans Mono).
+Bila Chromium tidak ada atau gagal, paket tetap dibuat tanpa PDF dan alasannya dicatat di
+`manifest.json` (`pdf`) dan `BACA_SAYA.txt`. Pengaturan di garda.env: `GARDA_REPORTS_PDF=0`
+(matikan), `GARDA_REPORTS_CHROMIUM`, `GARDA_REPORTS_PDF_TIMEOUT` (bawaan 120 detik).
+`laporan.html` yang dibuka online memakai font Fraunces/Inter/Roboto Mono dari Google Fonts
+(`GARDA_REPORTS_WEBFONTS=0` untuk mematikan).
 
 **Keamanan**: tanpa login, jadi default HANYA dari Tailscale (100.64.0.0/10). Perangkat lain di WiFi
 rumah/kantor dan loopback ditolak. Menambah jaringan: `GARDA_REPORTS_ALLOWED_NETS` di garda.env. Menolak

@@ -13,7 +13,7 @@ paket unduhan ZIP:
   * per kategori (insiden & respons IPS, deteksi IDS, notifikasi SOC, aksi
     operator, eksperimen, sistem, telemetri ESP32, dataset ML),
   * format CSV (Excel), JSONL (asli, bisa di-ingest ulang ke SIEM) dan laporan
-    HTML yang bisa dicetak ke PDF,
+    HTML gaya editorial + PDF A4 (Chromium headless, bila ada),
   * manifest.json + SHA256SUMS.txt untuk integritas bukti.
 
 Karena terpisah, layanan ini bisa dipasang / di-restart tanpa menyentuh
@@ -34,7 +34,9 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
+import subprocess
 import sys
 import tempfile
 import threading
@@ -43,9 +45,10 @@ import zipfile
 from collections import Counter, OrderedDict, defaultdict
 from datetime import datetime, timedelta, timezone
 from html import escape
+from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-VERSION = "1.0"
+VERSION = "1.1"
 
 # ---------------------------------------------------------------------------
 # Konfigurasi (sama dengan server.py: /etc/garda-iot/garda.env + environment)
@@ -96,6 +99,12 @@ TMP_DIR = cfg("GARDA_REPORTS_TMP", tempfile.gettempdir())
 MIN_FREE_BYTES = int(cfg("GARDA_REPORTS_MIN_FREE_MB", 512)) * 1024 * 1024
 MAX_DAYS = cfg("GARDA_REPORTS_MAX_DAYS", 93)
 MAX_PARTS = cfg("GARDA_REPORTS_MAX_PARTS", 400)
+# PDF A4 laporan utama dibuat dengan Chromium headless (tanpa jaringan). 0 = matikan.
+PDF_ENABLED = cfg("GARDA_REPORTS_PDF", True)
+CHROMIUM = cfg("GARDA_REPORTS_CHROMIUM", "")
+PDF_TIMEOUT = cfg("GARDA_REPORTS_PDF_TIMEOUT", 120)
+# Laporan HTML memuat font Fraunces/Inter/Roboto Mono dari Google Fonts bila dibuka online.
+WEBFONTS = cfg("GARDA_REPORTS_WEBFONTS", True)
 TZ_OFFSET_HOURS = cfg("GARDA_REPORTS_TZ_OFFSET", 7)      # WIB
 TZ_NAME = cfg("GARDA_REPORTS_TZ_NAME", "WIB")
 TZ = timezone(timedelta(hours=TZ_OFFSET_HOURS))
@@ -582,6 +591,17 @@ class TelemetryAggregator:
 # ---------------------------------------------------------------------------
 
 
+ACT_STEPS = [60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400]
+
+
+def activity_step(span: float) -> int:
+    """Lebar ember strip aktivitas laporan: kelipatan rapi, paling banyak 120 ember."""
+    for s in ACT_STEPS:
+        if span / s <= 120:
+            return s
+    return int(math.ceil(span / 120 / 86400.0)) * 86400
+
+
 def _stats(values: list[float]) -> dict[str, Any]:
     v = [x for x in values if x is not None]
     if not v:
@@ -611,6 +631,10 @@ class Summary:
         self.normal_label_samples = 0
         self.held = 0
         self.telegram_errors = 0
+        # strip aktivitas laporan: ember waktu berukuran rapi, maksimal 120 ember
+        self.act_step = activity_step(max(t1 - t0, 1.0))
+        nb = max(1, int(math.ceil((t1 - t0) / self.act_step)))
+        self.act_n, self.act_atk, self.act_blk, self.act_ml = [0] * nb, [0] * nb, [0] * nb, [0] * nb
 
     # -- event -----------------------------------------------------------------
     def add_event(self, ts: float, e: dict[str, Any]):
@@ -690,6 +714,12 @@ class Summary:
         ml = r.get("rf_prediction") == "dos" and r.get("xgb_prediction") == "dos"
         if ml:
             self.ml_dos_samples += 1
+        i = int((ts - self.t0) // self.act_step)
+        if 0 <= i < len(self.act_n):
+            self.act_n[i] += 1
+            self.act_atk[i] += st in ATTACK_STATES
+            self.act_blk[i] += r.get("block_active") in (True, "true")
+            self.act_ml[i] += ml
         if r.get("label") == "normal" and not r.get("block_active") in (True, "true"):
             self.normal_label_samples += 1
             if ml:
@@ -772,9 +802,11 @@ class Summary:
             },
             "event": dict(self.event_counts.most_common()),
             "kategori": dict(self.cat_counts),
+            "aktivitas": {"ember_detik": self.act_step, "mulai_unix": self.t0, "n": self.act_n,
+                          "serangan": self.act_atk, "blokir": self.act_blk, "ml_dos": self.act_ml},
             "insiden": [{
                 "case_id": c["case_id"], "src_ip": c["src_ip"] or "unknown",
-                "terkonfirmasi": fmt_local(c["confirmed"]),
+                "terkonfirmasi": fmt_local(c["confirmed"]), "terkonfirmasi_unix": c["confirmed"],
                 "anomali_ke_konfirmasi_s": _r(d(c["first_anomaly"], c["confirmed"])),
                 "telegram_s": _r(d(c["confirmed"], c["telegram"])),
                 "blokir_s": _r(d(c["confirmed"], c["auto_block"])),
@@ -787,7 +819,8 @@ class Summary:
             } for c in incidents],
             "run_uji": [{
                 "run_id": r["run_id"], "skenario": r["scenario"], "mulai": fmt_local(r["start"]),
-                "selesai": fmt_local(r["end"]), "deteksi_s": _r(d(r["start"], r["confirm"])),
+                "selesai": fmt_local(r["end"]), "mulai_unix": r["start"], "selesai_unix": r["end"],
+                "deteksi_s": _r(d(r["start"], r["confirm"])),
                 "blokir_s": _r(d(r["start"], r["block"])),
             } for r in runs],
         }
@@ -819,123 +852,687 @@ def _fmt_s(v: Any) -> str:
     return escape(str(v))
 
 
-def render_report_html(summary: dict[str, Any], meta: dict[str, Any]) -> str:
+R3 = {"bg": "#f5f0e6", "card": "#ece5d6", "line": "#d8cfbd", "ink": "#1d2b24", "ink2": "#4a564f",
+      "ink3": "#5f6a63", "acc": "#c2452d", "block": "#2f6b55", "ok": "#d9d0bd", "gap": "#ebe4d6",
+      "gapline": "#cfc5b1", "page": "#e7dfcf"}
+R3_STATES = [("NORMAL", "normal", "#6f9a7f"), ("UNDER MONITORING", "dipantau", "#d79a52"),
+             ("SUSPICIOUS", "mencurigakan", "#e6c05a"), ("DOS ATTACK IN PROGRESS", "DoS berlangsung", "#c2452d"),
+             ("RECOVERY MONITORING", "pemulihan", "#5b84b1"), ("CONFIRMED DOS ATTACK", "DoS terkonfirmasi", "#8c2c1b")]
+R3_OTHER_STATE = "#a9a08c"
+# Font: Fraunces/Inter/Roboto Mono bila tersedia (Google Fonts saat dibuka online); PDF di Pi
+# memakai font sistem Pi (Linux Libertine O, Noto Sans, Noto Sans Mono) tanpa akses internet.
+R3_SERIF = '"Fraunces", "Linux Libertine O", Georgia, "Times New Roman", serif'
+R3_SANS = '"Inter", "Noto Sans", "Segoe UI", system-ui, Arial, sans-serif'
+R3_MONO = '"Roboto Mono", "Noto Sans Mono", "DejaVu Sans Mono", Consolas, monospace'
+R3_FONTS_URL = ("https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,600"
+                "&family=Inter:wght@400;500;600&family=Roboto+Mono:wght@400;500;600&display=swap")
+BULAN = ["Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des"]
+# (judul, kunci waktu_detik, sumber nilai per titik, field)
+R3_METRICS = [("Serangan uji → DoS terkonfirmasi", "awal_serangan_ke_konfirmasi", "run_uji", "deteksi_s"),
+              ("Serangan uji → auto block", "awal_serangan_ke_blokir", "run_uji", "blokir_s"),
+              ("Anomali pertama → DoS terkonfirmasi", "anomali_ke_konfirmasi", "insiden", "anomali_ke_konfirmasi_s"),
+              ("DoS terkonfirmasi → Telegram", "konfirmasi_ke_telegram", "insiden", "telegram_s"),
+              ("DoS terkonfirmasi → auto block", "konfirmasi_ke_blokir", "insiden", "blokir_s"),
+              ("DoS terkonfirmasi → ESP32 pulih", "konfirmasi_ke_pulih", "insiden", "pulih_s"),
+              ("Lama blokir efektif", "lama_blokir", "insiden", "lama_blokir_s")]
+R3_MAX_ROWS = 300            # baris insiden di laporan; daftar lengkap ada di CSV/JSON
+R3_W = 666                   # lebar isi halaman (A4 210 mm - 2 x 17 mm) dalam px CSS
+JENIS_LAPORAN = [(3600, "LAPORAN RESPONS INSIDEN"), (3 * 3600, "LAPORAN RESPONS INSIDEN"),
+                 (6 * 3600, "LAPORAN RESPONS INSIDEN"), (8 * 3600, "LAPORAN SHIFT"),
+                 (12 * 3600, "LAPORAN SHIFT 12 JAM"), (86400, "LAPORAN HARIAN"), (7 * 86400, "LAPORAN MINGGUAN"),
+                 (14 * 86400, "LAPORAN DUA MINGGUAN"), (30 * 86400, "LAPORAN BULANAN")]
+_SATUAN = ["nol", "satu", "dua", "tiga", "empat", "lima", "enam", "tujuh", "delapan", "sembilan"]
+
+
+def _id_num(x: Any, d: int = 1) -> str:
+    """Angka gaya Indonesia (12.345,6); '–' bila kosong."""
+    if x is None or x == "":
+        return "–"
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return escape(str(x))
+    if not math.isfinite(v):
+        return "–"
+    return f"{v:,.{d}f}".replace(",", "\x00").replace(".", ",").replace("\x00", ".")
+
+
+def _sec(v: Any) -> str:
+    if v is None or v == "":
+        return "–"
+    return _id_num(v, 0 if abs(float(v)) >= 100 else 1)
+
+
+def _pct_txt(v: float) -> str:
+    return "&lt;0,1" if 0 < v < 0.05 else _id_num(v, 1)
+
+
+def _kata(n: int) -> str:
+    if n < 10:
+        return _SATUAN[n]
+    if n == 10:
+        return "sepuluh"
+    if n == 11:
+        return "sebelas"
+    if n < 20:
+        return _SATUAN[n - 10] + " belas"
+    if n < 100:
+        return _SATUAN[n // 10] + " puluh" + (" " + _SATUAN[n % 10] if n % 10 else "")
+    return str(n)
+
+
+def durasi_kata(span: float) -> str:
+    """'Dua puluh empat jam', 'Tujuh hari', '2,5 jam' untuk judul laporan."""
+    days, hours, mins = round(span / 86400), round(span / 3600), round(span / 60)
+    if days >= 2 and abs(span - days * 86400) < 60 and days < 100:
+        s = _kata(days) + " hari"
+    elif hours >= 1 and abs(span - hours * 3600) < 60 and hours < 100:
+        s = _kata(hours) + " jam"
+    elif span >= 3600:
+        s = _id_num(span / 3600, 1) + " jam"
+    else:
+        s = (_kata(mins) if 0 < mins < 100 else str(mins)) + " menit"
+    return s[:1].upper() + s[1:]
+
+
+def jenis_laporan(span: float) -> str:
+    for sec, name in JENIS_LAPORAN:
+        if abs(span - sec) < 60:
+            return name
+    return "LAPORAN SOC"
+
+
+def _tgl(ts: float, jam: bool = True) -> str:
+    d = local_dt(ts)
+    s = f"{d.day} {BULAN[d.month - 1]} {d.year}"
+    return s + (d.strftime(" %H:%M") if jam else "")
+
+
+def periode_teks(t0: float, t1: float) -> str:
+    a, b = local_dt(t0), local_dt(t1)
+    if a.date() == b.date() or (b - a <= timedelta(days=1) and b.hour == 0 and b.minute == 0 and b.second == 0
+                                and a.date() == (b - timedelta(seconds=1)).date()):
+        end = b.strftime("%H:%M") if a.date() == b.date() else "24:00"
+        return f"{_tgl(t0, False)}, {a.strftime('%H:%M')} – {end} {TZ_NAME}"
+    return f"{_tgl(t0)} – {_tgl(t1)} {TZ_NAME}"
+
+
+def _nice_ceil(v: float) -> float:
+    if v <= 0:
+        return 1.0
+    e = 10 ** math.floor(math.log10(v))
+    for m in (1, 2, 2.5, 5, 10):
+        if v <= m * e + 1e-9:
+            return m * e
+    return 10 * e
+
+
+def _svg_clock(times: list[float], t0: float, t1: float, size: int = 300) -> str:
+    th = R3
+    cx = cy = size / 2
+    r = size / 2 - 22
+    out = [f'<svg class="clock" width="{size}" height="{size}" viewBox="0 0 {size} {size}" role="img" '
+           f'aria-label="Jam 24 jam: kapan DoS terkonfirmasi">']
+
+    def ang(ts: float) -> float:
+        d = local_dt(ts)
+        return (d.hour + d.minute / 60 + d.second / 3600) * 15 - 90
+
+    def pt(a: float, rr: float) -> tuple[float, float]:
+        return cx + rr * math.cos(math.radians(a)), cy + rr * math.sin(math.radians(a))
+
+    if t1 - t0 < 86400 - 60:              # jendela laporan < 1 hari: tandai jamnya
+        a0, a1 = ang(t0), ang(t1)
+        if a1 <= a0:
+            a1 += 360
+        (x0, y0), (x1, y1) = pt(a0, r - 17), pt(a1, r - 17)
+        out.append(f'<path d="M{x0:.1f},{y0:.1f} A{r - 17:.1f},{r - 17:.1f} 0 {1 if a1 - a0 > 180 else 0} 1 '
+                   f'{x1:.1f},{y1:.1f}" fill="none" stroke="{th["card"]}" stroke-width="30"/>')
+    out.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.1f}" fill="none" stroke="{th["line"]}"/>')
+    out.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r - 34:.1f}" fill="none" stroke="{th["line"]}"/>')
+    for hh in range(24):
+        (x0, y0), (x1, y1) = pt(hh * 15 - 90, r - 4), pt(hh * 15 - 90, r)
+        out.append(f'<line x1="{x0:.1f}" y1="{y0:.1f}" x2="{x1:.1f}" y2="{y1:.1f}" stroke="{th["ink3"]}"/>')
+        if hh % 6 == 0:
+            xt, yt = pt(hh * 15 - 90, r + 12)
+            out.append(f'<text x="{xt:.1f}" y="{yt + 3.5:.1f}" font-family=\'{R3_MONO}\' font-size="10" '
+                       f'fill="{th["ink3"]}" text-anchor="middle">{hh:02d}</text>')
+    for ts in times:
+        (x0, y0), (x1, y1) = pt(ang(ts), r - 32), pt(ang(ts), r - 6)
+        out.append(f'<line x1="{x0:.1f}" y1="{y0:.1f}" x2="{x1:.1f}" y2="{y1:.1f}" stroke="{th["acc"]}" '
+                   f'stroke-width="2.2" stroke-linecap="round" stroke-opacity="0.9"/>')
+    n = len(times)
+    if not n:
+        sub = "tanpa DoS terkonfirmasi"
+    elif t1 - t0 <= 86400 + 60:
+        a, b = local_dt(min(times)).strftime("%H:%M"), local_dt(max(times)).strftime("%H:%M")
+        sub = f"serangan · {a}" if a == b else f"serangan · {a}–{b}"
+    else:
+        busiest = Counter(local_dt(t).hour for t in times).most_common(1)[0][0]
+        sub = f"serangan · ramai {busiest:02d}:00–{(busiest + 1) % 24:02d}:00"
+    big = 40 if n < 1000 else 32
+    out.append(f'<text x="{cx:.1f}" y="{cy + 8:.1f}" font-family=\'{R3_SERIF}\' font-size="{big}" font-weight="600" '
+               f'fill="{th["ink"]}" text-anchor="middle">{_id_num(n, 0)}</text>')
+    out.append(f'<text x="{cx:.1f}" y="{cy + 28:.1f}" font-family=\'{R3_SANS}\' font-size="11" fill="{th["ink2"]}" '
+               f'text-anchor="middle">{escape(sub)}</text>')
+    return "".join(out) + "</svg>"
+
+
+def _step_label(step: int) -> str:
+    if step % 86400 == 0:
+        return "per hari" if step == 86400 else f"per {step // 86400} hari"
+    if step % 3600 == 0:
+        return "per jam" if step == 3600 else f"per {step // 3600} jam"
+    return f"per {step // 60} menit"
+
+
+def _svg_strip(act: dict[str, Any], w: int = R3_W, h: int = 30) -> tuple[str, bool]:
+    th = R3
+    n = len(act.get("n") or [])
+    if not n:
+        return "", False
+    gap = 1.5 if n <= 100 else 1.0
+    cw = (w - gap * (n - 1)) / n
+    step, t0 = act["ember_detik"], act["mulai_unix"]
+    out = [f'<svg class="strip" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" '
+           f'aria-label="Aktivitas {_step_label(step)}">']
+    has_gap = False
+    for i in range(n):
+        if act["serangan"][i]:
+            fill, extra = th["acc"], ""
+        elif act["blokir"][i]:
+            fill, extra = th["block"], ""
+        elif act["n"][i]:
+            fill, extra = th["ok"], ""
+        else:
+            has_gap = True
+            fill, extra = th["gap"], f' stroke="{th["gapline"]}" stroke-width="0.8"'
+        x = i * (cw + gap)
+        tip = (f"{fmt_local(t0 + i * step)[:16]} · {act['n'][i]} sampel · serangan {act['serangan'][i]} · "
+               f"blokir {act['blokir'][i]} · ML DoS {act['ml_dos'][i]}")
+        out.append(f'<rect x="{x:.2f}" y="0" width="{max(cw, 0.5):.2f}" height="{h}" rx="1.5" fill="{fill}"{extra}>'
+                   f'<title>{escape(tip)}</title></rect>')
+    return "".join(out) + "</svg>", has_gap
+
+
+def _strip_axis(t0: float, t1: float) -> str:
+    span = t1 - t0
+    out = []
+    for p in (0, 0.25, 0.5, 0.75, 1):
+        ts = t0 + span * p
+        d = local_dt(ts)
+        lab = d.strftime("%H:%M") if span <= 2 * 86400 else f"{d.day} {BULAN[d.month - 1]}"
+        tx = "0" if p == 0 else ("-100%" if p == 1 else "-50%")
+        out.append(f'<span style="left:{p * 100:.1f}%;transform:translateX({tx})">{escape(lab)}</span>')
+    return '<div class="axis">' + "".join(out) + "</div>"
+
+
+def _state_bar(states: dict[str, int], w: int = R3_W, h: int = 12) -> str:
+    total = float(sum(states.values()))
+    if total <= 0:
+        return '<div class="muted">Tidak ada telemetri pada periode ini.</div>'
+    known = {k for k, _, _ in R3_STATES}
+    items = [(k, lab, c, states.get(k, 0)) for k, lab, c in R3_STATES if states.get(k, 0)]
+    other = sum(v for k, v in states.items() if k not in known)
+    if other:
+        items.append(("_", "lainnya", R3_OTHER_STATE, other))
+    out = [f'<svg class="sbar" width="{w}" height="{h}" viewBox="0 0 {w} {h}" role="img" aria-label="Distribusi state IDS">'
+           f'<clipPath id="sbc"><rect width="{w}" height="{h}" rx="4"/></clipPath><g clip-path="url(#sbc)">']
+    x = 0.0
+    for _, lab, c, v in items:
+        ww = max(2.0, w * v / total)
+        out.append(f'<rect x="{x:.1f}" y="0" width="{ww:.1f}" height="{h}" fill="{c}"><title>{escape(lab)}: '
+                   f'{v} sampel</title></rect>')
+        x += ww
+    out.append("</g></svg>")
+    leg = "".join(f'<span><i class="dot" style="background:{c}"></i>{escape(lab)} '
+                  f'<b class="m">{_pct_txt(100 * v / total)}%</b></span>' for _, lab, c, v in items)
+    return "".join(out) + f'<div class="slegend">{leg}</div>'
+
+
+def _svg_dots(vals: list[float], vmax: float, med: float | None, w: int = 300, h: int = 18) -> str:
+    th = R3
+    out = [f'<svg width="{w}" height="{h}" viewBox="0 0 {w} {h}" aria-hidden="true">'
+           f'<line x1="0" x2="{w}" y1="{h / 2:.1f}" y2="{h / 2:.1f}" stroke="{th["line"]}"/>']
+    for v in vals:
+        x = 4 + (w - 8) * min(max(v, 0), vmax) / vmax
+        out.append(f'<circle cx="{x:.1f}" cy="{h / 2:.1f}" r="3.6" fill="{th["acc"]}" fill-opacity="0.55"/>')
+    if med is not None:
+        x = 4 + (w - 8) * min(max(med, 0), vmax) / vmax
+        out.append(f'<line x1="{x:.1f}" x2="{x:.1f}" y1="2" y2="{h - 2}" stroke="{th["acc"]}" stroke-width="2"/>')
+    return "".join(out) + "</svg>"
+
+
+def _r3_story(summary: dict[str, Any]) -> tuple[str, str, str]:
+    """(kalimat hasil di lead, paragraf 1, paragraf 2) - semua teks sudah di-escape."""
+    k, w, t, inc = summary["kpi"], summary["waktu_detik"], summary["telemetri"], summary["insiden"]
+    p = summary["periode"]
+    n = len(inc)
+    blocked = sum(1 for i in inc if i.get("blokir_s") is not None)
+    if not n:
+        outcome = "Tidak ada serangan DoS yang terkonfirmasi."
+    elif blocked == n:
+        outcome = ("Satu serangan DoS terkonfirmasi dan diblokir otomatis." if n == 1 else
+                   f"Semua {_id_num(n, 0)} serangan DoS yang terkonfirmasi diblokir otomatis.")
+    else:
+        outcome = f"{_id_num(n, 0)} serangan DoS terkonfirmasi, {_id_num(blocked, 0)} di antaranya diblokir otomatis."
+
+    times = [i["terkonfirmasi_unix"] for i in inc if i.get("terkonfirmasi_unix") is not None]
+    span = p["sampai_unix"] - p["dari_unix"]
+    if not n:
+        p1 = "Tidak ada tanda serangan yang lolos sampai tahap konfirmasi, jadi tidak ada IP yang diblokir."
+        if k.get("konfirmasi_ditahan_gerbang_trafik"):
+            p1 += (f" {_id_num(k['konfirmasi_ditahan_gerbang_trafik'], 0)} calon konfirmasi ditahan gerbang trafik "
+                   "karena tidak ada lalu lintas penyerang yang terukur.")
+    else:
+        if n == 1 and times:
+            p1 = f"Satu serangan terkonfirmasi pukul {local_dt(times[0]).strftime('%H:%M')}"
+        elif span <= 36 * 3600 and times:
+            p1 = (f"Serangan terkonfirmasi pertama pukul {local_dt(min(times)).strftime('%H:%M')} dan terakhir "
+                  f"pukul {local_dt(max(times)).strftime('%H:%M')}")
+        else:
+            days = len({local_dt(x).date() for x in times}) or 1
+            busiest = Counter(local_dt(x).hour for x in times).most_common(1)[0][0] if times else 0
+            p1 = (f"Serangan terkonfirmasi muncul pada {_id_num(days, 0)} hari berbeda, paling sering pukul "
+                  f"{busiest:02d}:00–{(busiest + 1) % 24:02d}:00")
+        ips = Counter(i["src_ip"] for i in inc if i.get("src_ip") and i["src_ip"] != "unknown")
+        if len(ips) == 1:
+            p1 += f' dari <span class="m">{escape(next(iter(ips)))}</span>'
+        elif len(ips) > 1:
+            top = ips.most_common(1)[0][0]
+            p1 += f' dari {len(ips)} alamat IP (terbanyak <span class="m">{escape(top)}</span>)'
+        runs = summary.get("run_uji") or []
+        wins = [(r.get("mulai_unix"), r.get("selesai_unix") or p["sampai_unix"]) for r in runs if r.get("mulai_unix")]
+        in_run = sum(1 for x in times if any(a <= x <= b for a, b in wins))
+        scen = sorted({str(r.get("skenario")) for r in runs if r.get("skenario")})
+        scen_txt = ", ".join(f'<span class="m">{escape(s)}</span>' for s in scen[:3])
+        if wins and in_run == len(times) and times:
+            p1 += " — semuanya terjadi selama run uji" + (f" {scen_txt}" if scen_txt else "")
+        elif wins and in_run:
+            p1 += f" — {_id_num(in_run, 0)} di antaranya selama run uji" + (f" {scen_txt}" if scen_txt else "")
+        p1 += "."
+
+    ep = k.get("episode_anomali_ml") or 0
+    if ep and not n:
+        p2 = (f"Model ML menandai {_id_num(ep, 0)} episode anomali; lapisan stateful menyaring semuanya "
+              "sehingga tidak ada yang menjadi alarm.")
+    elif ep:
+        p2 = (f"Model ML menandai {_id_num(ep, 0)} episode anomali; lapisan stateful menyaring "
+              f"{_id_num(k.get('disaring_lapisan_stateful_persen'), 1)}% di antaranya sehingga "
+              f"{_id_num(n, 0)} yang menjadi DoS terkonfirmasi.")
+    else:
+        p2 = "Model ML tidak menandai episode anomali pada periode ini."
+    if w["lama_blokir"]["n"]:
+        p2 += f" Blokir rata-rata bertahan {_sec(w['lama_blokir']['mean'])} detik."
+    if t.get("cakupan_persen") is not None:
+        p2 += f" Telemetri tercatat {_id_num(t['cakupan_persen'], 1)}% dari periode"
+        p2 += (f", dengan {_id_num(t['jeda_lebih_10s'], 0)} jeda lebih dari 10 detik." if t.get("jeda_lebih_10s")
+               else " tanpa jeda lebih dari 10 detik.")
+    return outcome, p1, p2
+
+
+def _big(value: str, unit: str, desc: str) -> str:
+    return (f'<div class="big"><div class="bv">{value}<span class="bu">{escape(unit)}</span></div>'
+            f'<div class="bd">{escape(desc)}</div></div>')
+
+
+def _r3_bigs(summary: dict[str, Any]) -> str:
+    k, w, t = summary["kpi"], summary["waktu_detik"], summary["telemetri"]
+    if not summary["insiden"]:       # periode tenang: tampilkan kerja penyaringan + kelengkapan data
+        filt = k.get("disaring_lapisan_stateful_persen")
+        return (_big(_id_num(k.get("episode_anomali_ml") or 0, 0), "episode", "anomali yang ditandai model ML")
+                + (_big(_id_num(filt, 0 if float(filt).is_integer() else 1), "persen",
+                        "disaring lapisan stateful, tidak menjadi alarm")
+                   if filt is not None else _big("–", "", "tidak ada episode untuk disaring"))
+                + (_big(_id_num(t["cakupan_persen"], 1), "persen", "periode yang tercatat telemetri")
+                   if t.get("cakupan_persen") is not None else _big("–", "", "tidak ada telemetri pada periode ini")))
+    out = []
+    if w["awal_serangan_ke_konfirmasi"]["n"]:
+        out.append(_big(_sec(w["awal_serangan_ke_konfirmasi"]["median"]), "detik",
+                        "median dari awal serangan uji sampai DoS terkonfirmasi"))
+    elif w["anomali_ke_konfirmasi"]["n"]:
+        out.append(_big(_sec(w["anomali_ke_konfirmasi"]["median"]), "detik",
+                        "median dari anomali pertama sampai DoS terkonfirmasi"))
+    else:
+        out.append(_big("–", "", "belum ada DoS terkonfirmasi untuk diukur"))
+    if w["awal_serangan_ke_blokir"]["n"]:
+        out.append(_big(_sec(w["awal_serangan_ke_blokir"]["median"]), "detik",
+                        "median dari awal serangan uji sampai penyerang diblokir nftables"))
+    elif w["konfirmasi_ke_blokir"]["n"]:
+        out.append(_big(_sec(w["konfirmasi_ke_blokir"]["median"]), "detik",
+                        "median dari DoS terkonfirmasi sampai penyerang diblokir nftables"))
+    else:
+        out.append(_big("–", "", "belum ada blokir otomatis"))
+    pct = k.get("telegram_keterkiriman_persen")
+    if pct is None:
+        out.append(_big("–", "", "belum ada alert Telegram pada periode ini"))
+    else:
+        out.append(_big(_id_num(pct, 0 if float(pct).is_integer() else 1), "persen",
+                        f"alert Telegram terkirim, {k.get('telegram_alert_gagal', 0)} gagal"))
+    return "".join(out)
+
+
+def _r3_metrics(summary: dict[str, Any]) -> str:
+    w = summary["waktu_detik"]
+    rows = []
+    for title, key, src, field in R3_METRICS:
+        s = w[key]
+        vals = [float(x[field]) for x in summary.get(src) or [] if x.get(field) is not None]
+        if vals:
+            vmax = _nice_ceil(max(vals))
+            strip = (f'<div class="mstrip">{_svg_dots(vals, vmax, s["median"], w=248)}'
+                     f'<span class="mn">0–{_id_num(vmax, 0 if vmax >= 10 else 1)} s · n {len(vals)}</span></div>')
+        else:
+            strip = '<span class="muted small">belum ada data pada periode ini</span>'
+        unit = "<small>s</small>" if s["median"] is not None else ""
+        rows.append(f'<div class="met"><div>{escape(title)}</div><div class="mv">{_sec(s["median"])}{unit}</div>'
+                    f'{strip}</div>')
+    return "".join(rows)
+
+
+def _r3_incidents(summary: dict[str, Any]) -> str:
+    inc = summary["insiden"]
+    if not inc:
+        return '<p class="muted">Tidak ada DoS terkonfirmasi pada periode ini.</p>'
+    p = summary["periode"]
+    long_span = p["sampai_unix"] - p["dari_unix"] > 86400 + 60
+    ids = [str(i["case_id"]) for i in inc]
+    pref = os.path.commonprefix(ids)
+    pref = pref[:pref.rfind("-") + 1] if "-" in pref else ""
+    rows = []
+    for i in inc[:R3_MAX_ROWS]:
+        cid = str(i["case_id"])
+        show = ("…" + cid[len(pref):]) if len(pref) > 6 else cid
+        tu = i.get("terkonfirmasi_unix")
+        if tu is not None:
+            d = local_dt(tu)
+            when = d.strftime("%H:%M:%S") if not long_span else f"{d.day} {BULAN[d.month - 1]} {d.strftime('%H:%M')}"
+        else:
+            when = str(i.get("terkonfirmasi", ""))[11:19]
+        xai = str(i.get("alasan_xai") or "")
+        short = re.sub(r"(\d)\.(\d)", r"\1,\2", xai.split(" (")[0].replace("packet_rate", "packet rate"))
+        short = short if len(short) <= 34 else short[:33] + "…"
+        lb = i.get("lama_blokir_s")
+        rows.append(f'<tr><td class="m" title="{escape(cid)}">{escape(show)}</td><td class="m">{escape(when)}</td>'
+                    f'<td class="m">{escape(str(i.get("src_ip") or ""))}</td><td class="n">{_sec(i.get("telegram_s"))}</td>'
+                    f'<td class="n">{_sec(i.get("blokir_s"))}</td>'
+                    f'<td class="n">{(_id_num(lb, 0) + " s") if lb is not None else "–"}</td>'
+                    f'<td class="n">{escape(str(i.get("diperpanjang") or 0))}</td><td class="n">{_sec(i.get("pulih_s"))}</td>'
+                    f'<td class="x" title="{escape(xai)}">{escape(short) or "–"}</td></tr>')
+    more = ""
+    if len(inc) > R3_MAX_ROWS:
+        more = (f'<p class="muted small">… dan {_id_num(len(inc) - R3_MAX_ROWS, 0)} insiden lain. Daftar lengkap ada di '
+                f'insiden.csv dan ringkasan.json pada paket yang sama.</p>')
+    return ('<table class="inc"><thead><tr><th>Case</th><th>Terkonfirmasi</th><th>Sumber</th><th class="n">→Telegram</th>'
+            '<th class="n">→Blokir</th><th class="n">Lama blokir</th><th class="n">Perpanj.</th><th class="n">→Pulih</th>'
+            f'<th>Alasan (XAI)</th></tr></thead><tbody>{"".join(rows)}</tbody></table>{more}')
+
+
+R3_CSS = """
+:root{--bg:%(bg)s;--card:%(card)s;--line:%(line)s;--ink:%(ink)s;--ink2:%(ink2)s;--ink3:%(ink3)s;--acc:%(acc)s;
+--block:%(block)s;--page:%(page)s;--serif:%(serif)s;--sans:%(sans)s;--mono:%(mono)s}
+*{box-sizing:border-box}
+html{background:var(--page);-webkit-print-color-adjust:exact;print-color-adjust:exact}
+body{margin:0;color:var(--ink);font:13px/1.5 var(--sans);background:var(--page)}
+.sheet{width:794px;min-height:1123px;margin:28px auto;background:var(--bg);padding:60px 64px 84px;position:relative;
+box-shadow:0 1px 2px rgba(29,43,36,.08),0 12px 32px rgba(29,43,36,.10)}
+.mast{display:flex;justify-content:space-between;gap:16px;font:10.5px/1.2 var(--mono);letter-spacing:.14em;color:var(--ink3);text-transform:uppercase}
+h1{font:600 54px/1.02 var(--serif);letter-spacing:-.025em;margin:40px 0 0;font-variation-settings:"opsz" 144}
+.lead{font-size:14px;line-height:1.6;color:var(--ink2);margin:16px 0 0;max-width:540px}
+.hero{display:grid;grid-template-columns:300px minmax(0,1fr);gap:34px;align-items:center;margin-top:24px}
+.clock{display:block}
+.story{font-size:13.5px;line-height:1.7;color:var(--ink2)}.story p{margin:0 0 12px}.story p:last-child{margin:0}
+.m{font-family:var(--mono);font-size:.92em;font-variant-numeric:tabular-nums}
+.bigs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:22px;margin-top:28px}
+.big{padding-top:14px;border-top:2px solid var(--ink)}
+.bv{font:600 46px/1 var(--serif);letter-spacing:-.02em;white-space:nowrap;font-variation-settings:"opsz" 144}
+.bu{font:400 16px/1 var(--serif);color:var(--ink2);margin-left:6px;letter-spacing:0}
+.bd{font-size:12.5px;color:var(--ink2);margin-top:8px;line-height:1.45}
+.sec{margin-top:30px}
+.sech{display:flex;justify-content:space-between;align-items:center;gap:12px;font-size:11px;letter-spacing:.1em;color:var(--ink3);text-transform:uppercase;margin-bottom:10px}
+.leg{display:inline-flex;gap:12px;letter-spacing:0;text-transform:none}.leg span{display:inline-flex;align-items:center;gap:5px}
+.dot{width:8px;height:8px;border-radius:50%%;display:inline-block;flex:none}
+.dot.gap{background:%(gap)s;box-shadow:inset 0 0 0 1px %(gapline)s}
+.strip,.sbar{display:block;max-width:100%%;height:auto}
+.axis{position:relative;height:14px;font:9.5px/1.4 var(--mono);color:var(--ink3);margin-top:5px}.axis span{position:absolute;top:0;white-space:nowrap}
+.slegend{display:flex;flex-wrap:wrap;gap:6px 16px;margin-top:8px;font-size:11px;color:var(--ink2)}
+.slegend span{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.slegend b{font-weight:400}
+.foot{position:absolute;left:64px;right:64px;bottom:34px;display:flex;justify-content:space-between;gap:16px;font-size:10.5px;color:var(--ink3);border-top:1px solid var(--line);padding-top:10px}
+h2{font:600 30px/1.15 var(--serif);letter-spacing:-.02em;margin:30px 0 4px;font-variation-settings:"opsz" 72}
+h3{font:600 17px/1.25 var(--serif);margin:26px 0 8px}
+.sub{font-size:12.5px;color:var(--ink2);margin-bottom:6px}
+.muted{color:var(--ink3)}.small{font-size:11px}
+.met{display:grid;grid-template-columns:236px 58px minmax(0,1fr);gap:14px;align-items:center;padding:9px 0;border-bottom:1px solid var(--line);font-size:12.5px}
+.mv{font:600 20px/1 var(--serif);text-align:right;white-space:nowrap}.mv small{font:400 11px var(--sans);color:var(--ink3);margin-left:2px}
+.mstrip{display:flex;align-items:center;gap:10px}.mstrip svg{display:block;flex:none}.mn{font:9px var(--mono);color:var(--ink3);white-space:nowrap}
+table{width:100%%;border-collapse:collapse;font-size:10.5px}
+th{text-align:left;font-weight:600;font-size:9px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink2);padding:6px 7px;border-bottom:1px solid var(--ink);white-space:nowrap}
+td{padding:5px 7px;border-bottom:1px solid var(--line);vertical-align:top}
+td.n,th.n{text-align:right}td.n,td.m{font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+td.x{color:var(--ink2);white-space:nowrap}
+table.kv td:first-child{color:var(--ink2)}table.kv td.n{width:30%%}
+.note{font-size:11.5px;color:var(--ink2);line-height:1.65;border-left:2px solid var(--line);padding-left:12px;margin:10px 0}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:26px}
+.colophon{margin-top:22px;font-size:10.5px;color:var(--ink3);line-height:1.6}
+@page{size:A4;margin:16mm 17mm 18mm;background:%(bg)s;
+ @bottom-left{content:"GARDA-IoT · Edge IDS/IPS · laporan otomatis dari log Raspberry Pi";font-family:%(sans)s;font-size:8pt;color:%(ink3)s;vertical-align:top;padding-top:5mm}
+ @bottom-right{content:counter(page) " / " counter(pages);font-family:%(mono)s;font-size:8pt;color:%(ink3)s;vertical-align:top;padding-top:5mm}}
+@page :first{margin:0;@bottom-left{content:none}@bottom-right{content:none}}
+@media print{
+ html,body{background:var(--bg)}
+ .sheet{width:auto;min-height:0;margin:0;padding:0;box-shadow:none;background:transparent}
+ .cover{height:297mm;padding:16mm 17mm 0;overflow:hidden;break-after:page}
+ .cover .foot{left:17mm;right:17mm;bottom:9mm}
+ .flow{break-before:page}.flow .foot{display:none}
+ .met,tr,.big,.hero{break-inside:avoid}
+ h2,h3,.sech{break-after:avoid}
+ thead{display:table-header-group}
+}
+"""
+
+
+def render_report_html(summary: dict[str, Any], meta: dict[str, Any], for_pdf: bool = False) -> str:
+    """Laporan gaya R3 "Editorial": halaman sampul (jam 24 jam, 3 angka utama, strip aktivitas,
+    state IDS), halaman respons + catatan insiden, lalu lampiran angka lengkap & metodologi.
+    for_pdf=True: tanpa tautan font online (dicetak Chromium di Pi tanpa internet)."""
     k, w, t = summary["kpi"], summary["waktu_detik"], summary["telemetri"]
     p = summary["periode"]
-
-    def kpi(label, value, note=""):
-        return (f'<div class="kpi"><div class="kv">{_fmt_s(value)}</div><div class="kl">{escape(label)}</div>'
-                + (f'<div class="kn">{escape(note)}</div>' if note else "") + "</div>")
+    t0, t1 = float(p["dari_unix"]), float(p["sampai_unix"])
+    span = t1 - t0
+    per = periode_teks(t0, t1)
+    outcome, p1, p2 = _r3_story(summary)
+    act = summary.get("aktivitas") or {}
+    strip, has_gap = _svg_strip(act) if act else ("", False)
+    times = [i["terkonfirmasi_unix"] for i in summary["insiden"] if i.get("terkonfirmasi_unix") is not None]
+    jenis = jenis_laporan(span)
+    title_words = durasi_kata(span)
+    leg = (f'<span><i class="dot" style="background:{R3["acc"]}"></i>serangan</span>'
+           f'<span><i class="dot" style="background:{R3["block"]}"></i>diblokir</span>'
+           + ('<span><i class="dot gap"></i>tanpa data</span>' if has_gap else ""))
+    strip_html = (f'<div class="sec"><div class="sech"><span>Sepanjang periode · {escape(_step_label(act["ember_detik"]))}'
+                  f'</span><span class="leg">{leg}</span></div>{strip}{_strip_axis(t0, t1)}</div>') if strip else ""
 
     def srow(label, s):
-        return (f"<tr><td>{escape(label)}</td><td class=n>{s['n']}</td><td class=n>{_fmt_s(s['mean'])}</td>"
-                f"<td class=n>{_fmt_s(s['median'])}</td><td class=n>{_fmt_s(s['min'])}</td>"
-                f"<td class=n>{_fmt_s(s['max'])}</td></tr>")
+        return (f'<tr><td>{escape(label)}</td><td class="n">{s["n"]}</td><td class="n">{_sec(s["mean"])}</td>'
+                f'<td class="n">{_sec(s["median"])}</td><td class="n">{_sec(s["min"])}</td><td class="n">{_sec(s["max"])}</td></tr>')
 
-    inc_rows = "".join(
-        f"<tr><td class=m>{escape(i['case_id'])}</td><td class=m>{escape(i['terkonfirmasi'])}</td>"
-        f"<td class=m>{escape(i['src_ip'])}</td><td class=n>{_fmt_s(i['anomali_ke_konfirmasi_s'])}</td>"
-        f"<td class=n>{_fmt_s(i['telegram_s'])}</td><td class=n>{_fmt_s(i['blokir_s'])}</td>"
-        f"<td class=n>{_fmt_s(i['lama_blokir_s'])}</td><td class=n>{i['diperpanjang']}</td>"
-        f"<td class=n>{_fmt_s(i['pulih_s'])}</td><td>{escape(i['mitre'])}</td>"
-        f"<td class=x>{escape(str(i['alasan_xai'])[:160])}</td></tr>"
-        for i in summary["insiden"]) or '<tr><td colspan=11 class=empty>Tidak ada DoS terkonfirmasi pada periode ini.</td></tr>'
+    def kv(label, value):
+        return f'<tr><td>{escape(label)}</td><td class="n">{value}</td></tr>'
+
     run_rows = "".join(
-        f"<tr><td class=m>{escape(str(r['run_id']))}</td><td>{escape(str(r['skenario'] or ''))}</td>"
-        f"<td class=m>{escape(r['mulai'])}</td><td class=m>{escape(r['selesai'])}</td>"
-        f"<td class=n>{_fmt_s(r['deteksi_s'])}</td><td class=n>{_fmt_s(r['blokir_s'])}</td></tr>"
+        f'<tr><td class="m">{escape(str(r["run_id"]))}</td><td>{escape(str(r["skenario"] or ""))}</td>'
+        f'<td class="m">{escape(str(r["mulai"]))}</td><td class="m">{escape(str(r["selesai"]))}</td>'
+        f'<td class="n">{_sec(r["deteksi_s"])}</td><td class="n">{_sec(r["blokir_s"])}</td></tr>'
         for r in summary["run_uji"])
-    state_rows = "".join(f"<tr><td>{escape(s)}</td><td class=n>{n}</td><td class=n>{_fmt_s(100 * n / t['sampel'] if t['sampel'] else None)}</td></tr>"
-                         for s, n in t["state"].items())
-    ev_rows = "".join(f"<tr><td class=m>{escape(n)}</td><td class=n>{c}</td></tr>" for n, c in summary["event"].items())
-    mitre_rows = "".join(f"<tr><td>{escape(a)}</td><td class=m>{escape(b)}</td><td>{escape(c)}</td><td>{escape(d)}</td><td>{escape(e)}</td></tr>"
-                         for a, b, c, d, e in MITRE_ROWS)
+    ev_items = list(summary["event"].items())
+    half = (len(ev_items) + 1) // 2
+
+    def ev_table(items):
+        body = "".join(f'<tr><td class="m">{escape(str(n))}</td><td class="n">{_id_num(c, 0)}</td></tr>' for n, c in items)
+        return f'<table class="kv"><tbody>{body or "<tr><td class=muted>–</td></tr>"}</tbody></table>'
+    ev_html = (f'<div class="two">{ev_table(ev_items[:half])}{ev_table(ev_items[half:])}</div>' if len(ev_items) > 6
+               else ev_table(ev_items))
+    mitre_rows = "".join(f"<tr><td>{escape(a)}</td><td class=\"m\">{escape(b)}</td><td>{escape(c)}</td>"
+                         f"<td>{escape(d)}</td><td>{escape(e)}</td></tr>" for a, b, c, d, e in MITRE_ROWS)
     sel = ", ".join(CATEGORIES[c]["label"] for c in meta.get("kategori", []) if c in CATEGORIES)
+    css = R3_CSS % dict(R3, serif=R3_SERIF, sans=R3_SANS, mono=R3_MONO)
+    fonts = "" if for_pdf or not WEBFONTS else (
+        '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+        f'<link rel="stylesheet" href="{escape(R3_FONTS_URL)}">')
+    mast2 = f'<div class="mast"><span>GARDA-IoT</span><span>{escape(per)}</span></div>'
+    ttd = f"{_tgl(t1, False).upper()}"
     return f"""<!doctype html><html lang="id"><head><meta charset="utf-8">
-<title>Laporan GARDA-IoT · {escape(p['dari'])} – {escape(p['sampai'])}</title>
-<style>
-:root{{--ink:#0f1726;--mut:#5b6b82;--line:#d5dde8;--acc:#0e7490;--bad:#b42335;--ok:#11734f}}
-*{{box-sizing:border-box}}body{{margin:0;font:13px/1.5 Inter,"Segoe UI",system-ui,sans-serif;color:var(--ink);background:#fff}}
-.page{{max-width:1080px;margin:0 auto;padding:32px 36px}}
-.mono,.m{{font-family:"JetBrains Mono",Consolas,ui-monospace,monospace;font-variant-numeric:tabular-nums}}
-header{{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid var(--ink);padding-bottom:12px;margin-bottom:18px}}
-.eyebrow{{font:600 10px/1 "JetBrains Mono",Consolas,monospace;letter-spacing:.18em;color:var(--acc);text-transform:uppercase}}
-h1{{font-size:22px;margin:6px 0 2px;letter-spacing:-.02em}}h2{{font-size:14px;margin:26px 0 8px;letter-spacing:.02em;text-transform:uppercase}}
-.meta{{text-align:right;color:var(--mut);font-size:11px}}.meta b{{color:var(--ink)}}
-.kpis{{display:grid;grid-template-columns:repeat(4,1fr);gap:0;border:1px solid var(--line)}}
-.kpi{{padding:12px 14px;border-right:1px solid var(--line);border-bottom:1px solid var(--line)}}.kpi:nth-child(4n){{border-right:0}}
-.kv{{font:700 22px/1.1 "JetBrains Mono",Consolas,monospace}}.kl{{color:var(--mut);font-size:11px;margin-top:4px}}.kn{{color:var(--mut);font-size:10px}}
-table{{width:100%;border-collapse:collapse;font-size:11.5px}}th{{text-align:left;font-weight:600;color:var(--mut);border-bottom:1px solid var(--ink);padding:6px 6px}}
-td{{border-bottom:1px solid var(--line);padding:5px 6px;vertical-align:top}}td.n,th.n{{text-align:right;font-family:"JetBrains Mono",Consolas,monospace}}
-td.x{{color:var(--mut);font-size:10.5px}}td.empty{{color:var(--mut);text-align:center;padding:14px}}
-.note{{color:var(--mut);font-size:11px;border-left:2px solid var(--line);padding-left:10px;margin:8px 0}}
-.two{{display:grid;grid-template-columns:1fr 1fr;gap:22px}}
-footer{{margin-top:28px;border-top:1px solid var(--line);padding-top:10px;color:var(--mut);font-size:10.5px;display:flex;justify-content:space-between}}
-@media print{{.page{{padding:0}}h2{{break-after:avoid}}tr{{break-inside:avoid}}}}
-</style></head><body><div class="page">
-<header><div><div class="eyebrow">GARDA-IoT · Laporan SOC</div><h1>Laporan keamanan {escape(p['dari'])} – {escape(p['sampai'])} {escape(p['zona'])}</h1>
-<div style="color:var(--mut)">Edge IDS/IPS ESP32 · Raspberry Pi 5 · durasi {_fmt_s(p['durasi_jam'])} jam</div></div>
-<div class="meta">Dibuat <b class="mono">{escape(meta['dibuat'])}</b><br>Sumber waktu: jam Raspberry Pi<br>Paket: {escape(meta.get('paket',''))}</div></header>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Laporan GARDA-IoT · {escape(per)}</title>{fonts}
+<style>{css}</style></head><body>
 
-<h2>Ringkasan</h2>
-<div class="kpis">
-{kpi('DoS terkonfirmasi', k['insiden_dos_terkonfirmasi'])}
-{kpi('Episode anomali ML', k['episode_anomali_ml'])}
-{kpi('Disaring lapisan stateful (%)', k['disaring_lapisan_stateful_persen'], 'episode yang tidak menjadi DoS')}
-{kpi('Konfirmasi ditahan (tanpa trafik)', k['konfirmasi_ditahan_gerbang_trafik'])}
-{kpi('Auto block', k['auto_block'], f"gagal {k['auto_block_gagal']} · diperpanjang {k['blokir_diperpanjang']}")}
-{kpi('Alert Telegram terkirim', k['telegram_alert_terkirim'], f"gagal {k['telegram_alert_gagal']}")}
-{kpi('Keterkiriman Telegram (%)', k['telegram_keterkiriman_persen'])}
-{kpi('Run uji DoS', k['run_uji_dos'], 'dari label dos_attack.py')}
-</div>
+<section class="sheet cover">
+<div class="mast"><span>GARDA-IoT</span><span>{escape(jenis)} · {escape(ttd)}</span></div>
+<h1>{escape(title_words)}<br>di tepi jaringan.</h1>
+<p class="lead">{escape(per)}. Satu perangkat ESP32, satu Raspberry Pi 5, dan {_id_num(t["sampel"], 0)} sampel telemetri. {escape(outcome)}</p>
+<div class="hero">{_svg_clock(times, t0, t1)}<div class="story"><p>{p1}</p><p>{p2}</p></div></div>
+<div class="bigs">{_r3_bigs(summary)}</div>
+{strip_html}
+<div class="sec"><div class="sech"><span>Keadaan IDS sepanjang periode</span></div>{_state_bar(t["state"])}</div>
+<div class="foot"><span>Edge IDS/IPS · laporan otomatis dari log Raspberry Pi</span><span>1</span></div>
+</section>
 
-<h2>Waktu respons (detik)</h2>
-<table><thead><tr><th>Ukuran</th><th class=n>n</th><th class=n>Rata-rata</th><th class=n>Median</th><th class=n>Min</th><th class=n>Maks</th></tr></thead><tbody>
-{srow('Awal serangan uji → DoS terkonfirmasi', w['awal_serangan_ke_konfirmasi'])}
-{srow('Awal serangan uji → auto block', w['awal_serangan_ke_blokir'])}
-{srow('Anomali pertama → DoS terkonfirmasi', w['anomali_ke_konfirmasi'])}
-{srow('DoS terkonfirmasi → alert Telegram', w['konfirmasi_ke_telegram'])}
-{srow('DoS terkonfirmasi → auto block', w['konfirmasi_ke_blokir'])}
-{srow('DoS terkonfirmasi → ESP32 pulih', w['konfirmasi_ke_pulih'])}
-{srow('Lama blokir efektif', w['lama_blokir'])}
+<section class="sheet flow">
+{mast2}
+<h2>Seberapa cepat sistem bereaksi</h2>
+<div class="sub">Median dalam detik. Titik = satu insiden (atau satu run uji), garis = median.</div>
+{_r3_metrics(summary)}
+<h2>Catatan insiden</h2>
+{_r3_incidents(summary)}
+<div class="foot"><span>MITRE ATT&amp;CK T0814 · T1499.002 · D3FEND D3-ITF</span><span>Respons &amp; insiden</span></div>
+</section>
+
+<section class="sheet flow">
+{mast2}
+<h2>Lampiran: angka lengkap</h2>
+<div class="sub">Semua angka di laporan ini juga tersedia di ringkasan.json pada paket yang sama.</div>
+<h3>Waktu respons (detik)</h3>
+<table><thead><tr><th>Ukuran</th><th class="n">n</th><th class="n">Rata-rata</th><th class="n">Median</th><th class="n">Min</th><th class="n">Maks</th></tr></thead><tbody>
+{"".join(srow(title, w[key]) for title, key, _, _ in R3_METRICS)}
 </tbody></table>
 <p class="note">"Awal serangan uji" diambil dari event LABEL_CHANGED (label dos) yang ditulis dos_attack.py, sehingga hanya tersedia untuk run uji. Ukuran lain dihitung per case_id dari events.jsonl.</p>
-
-<h2>Daftar insiden</h2>
-<table><thead><tr><th>Case</th><th>Terkonfirmasi</th><th>Sumber</th><th class=n>Anomali→konf.</th><th class=n>→Telegram</th><th class=n>→Blokir</th><th class=n>Lama blokir</th><th class=n>Perpanj.</th><th class=n>→Pulih</th><th>MITRE</th><th>Alasan (XAI)</th></tr></thead>
-<tbody>{inc_rows}</tbody></table>
-
-{'<h2>Run uji DoS</h2><table><thead><tr><th>Run</th><th>Skenario</th><th>Mulai</th><th>Selesai</th><th class=n>Deteksi (s)</th><th class=n>Blokir (s)</th></tr></thead><tbody>' + run_rows + '</tbody></table>' if run_rows else ''}
-
 <div class="two"><div>
-<h2>Ketersediaan telemetri</h2>
-<table><tbody>
-<tr><td>Sampel telemetri</td><td class=n>{t['sampel']}</td></tr>
-<tr><td>Laju (sampel/detik)</td><td class=n>{_fmt_s(t['laju_per_detik'])}</td></tr>
-<tr><td>Cakupan waktu (%)</td><td class=n>{_fmt_s(t['cakupan_persen'])}</td></tr>
-<tr><td>Jeda &gt; 10 detik</td><td class=n>{t['jeda_lebih_10s']}</td></tr>
-<tr><td>Jeda terpanjang (s)</td><td class=n>{_fmt_s(t['jeda_terpanjang_s'])}</td></tr>
-<tr><td>Sampel label normal, ML (RF &amp; XGB) menebak DoS</td><td class=n>{t['ml_dos_pada_label_normal']} / {t['sampel_label_normal']}</td></tr>
-<tr><td>Tingkat salah tebak per sampel (%)</td><td class=n>{_fmt_s(t['fpr_sampel_ml_persen'])}</td></tr>
+<h3>Ringkasan</h3>
+<table class="kv"><tbody>
+{kv("DoS terkonfirmasi", _id_num(k["insiden_dos_terkonfirmasi"], 0))}
+{kv("Episode anomali ML", _id_num(k["episode_anomali_ml"], 0))}
+{kv("Disaring lapisan stateful (%)", _id_num(k["disaring_lapisan_stateful_persen"], 2))}
+{kv("Konfirmasi ditahan (tanpa trafik)", _id_num(k["konfirmasi_ditahan_gerbang_trafik"], 0))}
+{kv("Auto block", _id_num(k["auto_block"], 0))}
+{kv("Auto block gagal", _id_num(k["auto_block_gagal"], 0))}
+{kv("Blokir diperpanjang", _id_num(k["blokir_diperpanjang"], 0))}
+{kv("Alert Telegram terkirim / gagal", f'{_id_num(k["telegram_alert_terkirim"], 0)} / {_id_num(k["telegram_alert_gagal"], 0)}')}
+{kv("Keterkiriman Telegram (%)", _id_num(k["telegram_keterkiriman_persen"], 2))}
+{kv("Gangguan koneksi bot Telegram", _id_num(k["telegram_gangguan_koneksi"], 0))}
+{kv("IGNORE operator / tanpa respons", f'{_id_num(k["ignore_operator"], 0)} / {_id_num(k["tanpa_respons_operator"], 0)}')}
+{kv("Run uji DoS", _id_num(k["run_uji_dos"], 0))}
 </tbody></table>
-<h2>Distribusi state IDS</h2>
-<table><thead><tr><th>State</th><th class=n>Sampel</th><th class=n>%</th></tr></thead><tbody>{state_rows or '<tr><td colspan=3 class=empty>–</td></tr>'}</tbody></table>
 </div><div>
-<h2>Jumlah event</h2>
-<table><thead><tr><th>Event</th><th class=n>Jumlah</th></tr></thead><tbody>{ev_rows or '<tr><td colspan=2 class=empty>–</td></tr>'}</tbody></table>
+<h3>Ketersediaan telemetri</h3>
+<table class="kv"><tbody>
+{kv("Sampel telemetri", _id_num(t["sampel"], 0))}
+{kv("Laju (sampel/detik)", _id_num(t["laju_per_detik"], 3))}
+{kv("Cakupan waktu (%)", _id_num(t["cakupan_persen"], 2))}
+{kv("Jeda > 10 detik", _id_num(t["jeda_lebih_10s"], 0))}
+{kv("Jeda terpanjang (s)", _id_num(t["jeda_terpanjang_s"], 1))}
+{kv("Label normal, RF & XGB menebak DoS", f'{_id_num(t["ml_dos_pada_label_normal"], 0)} / {_id_num(t["sampel_label_normal"], 0)}')}
+{kv("Salah tebak ML per sampel (%)", _id_num(t["fpr_sampel_ml_persen"], 2))}
+</tbody></table>
 </div></div>
-
-<h2>Pemetaan ancaman &amp; respons</h2>
+{('<h3>Run uji DoS</h3><table><thead><tr><th>Run</th><th>Skenario</th><th>Mulai</th><th>Selesai</th><th class="n">Deteksi (s)</th><th class="n">Blokir (s)</th></tr></thead><tbody>' + run_rows + '</tbody></table>') if run_rows else ''}
+<h3>Jumlah event</h3>
+{ev_html}
+<h3>Pemetaan ancaman &amp; respons</h3>
 <table><thead><tr><th>Kerangka</th><th>ID</th><th>Teknik</th><th>Taktik</th><th>Di GARDA</th></tr></thead><tbody>{mitre_rows}</tbody></table>
-
-<h2>Catatan metodologi</h2>
+<h3>Catatan metodologi</h3>
 <p class="note">Semua waktu berasal dari jam Raspberry Pi (timestamp_unix pada events.jsonl dan telemetry.jsonl), ditampilkan dalam {escape(TZ_NAME)} (UTC{TZ_OFFSET_HOURS:+d}). Waktu alert di Wazuh tidak dipakai karena jam VM Wazuh bisa tertinggal saat laptop tidur.
 "Episode anomali ML" = case_id yang pernah mendapat ANOMALY_DETECTED. "Disaring lapisan stateful" = episode yang tidak berlanjut ke DOS_CONFIRMED.
-"Tingkat salah tebak per sampel" hanya menghitung sampel berlabel normal tanpa blokir aktif; nilai ini adalah perilaku model, bukan alarm sistem.
-Kategori dalam paket: {escape(sel or '–')}. Integritas file: lihat SHA256SUMS.txt.</p>
+"Salah tebak ML per sampel" hanya menghitung sampel berlabel normal tanpa blokir aktif; nilai ini adalah perilaku model, bukan alarm sistem.
+Strip aktivitas: merah = ada sampel state DoS, hijau tua = ada blokir aktif, krem = normal, kotak bergaris = tidak ada telemetri.</p>
+<div class="colophon">Kategori dalam paket: {escape(sel or '–')} · Integritas file: SHA256SUMS.txt · Dibuat {escape(str(meta.get('dibuat', '')))} {escape(TZ_NAME)} · Paket {escape(str(meta.get('paket', '')))} · GARDA-IoT laporan v{VERSION}</div>
+<div class="foot"><span>GARDA-IoT · lampiran</span><span class="m">{escape(str(meta.get('paket', '')))}</span></div>
+</section>
+</body></html>"""
 
-<footer><span>GARDA-IoT laporan v{VERSION} · dibuat otomatis dari log Raspberry Pi</span><span class="mono">{escape(meta.get('paket',''))}</span></footer>
-</div></body></html>"""
+
+# ---------------------------------------------------------------------------
+# PDF A4 (Chromium headless; opsional, gagal = paket tetap dibuat tanpa PDF)
+# ---------------------------------------------------------------------------
+
+CHROMIUM_CMD: list[str] | None = None        # override (dipakai tes)
+
+
+def _chromium_cmd() -> list[str] | None:
+    if CHROMIUM_CMD:
+        return list(CHROMIUM_CMD)
+    if CHROMIUM:
+        if os.path.exists(CHROMIUM):
+            return [CHROMIUM]
+        found = shutil.which(CHROMIUM)
+        return [found] if found else None
+    for name in ("chromium", "chromium-browser", "google-chrome", "google-chrome-stable"):
+        found = shutil.which(name)
+        if found:
+            return [found]
+    return None
+
+
+def html_to_pdf(html: str, out_pdf: str, timeout: float | None = None) -> str | None:
+    """Cetak HTML ke PDF A4 dengan Chromium headless tanpa akses jaringan.
+    Kembalikan None bila berhasil, atau alasan singkat bila gagal."""
+    cmd = _chromium_cmd()
+    if not cmd:
+        return "Chromium tidak ditemukan"
+    # Tanpa sumber luar: <link> (font web dsb.) dibuang supaya Chromium tidak menunggu jaringan.
+    html = re.sub(r"<link\b[^>]*>", "", html, flags=re.I)
+    work = tempfile.mkdtemp(prefix="garda_pdf_", dir=TMP_DIR)
+    try:
+        src = os.path.join(work, "laporan.html")
+        with open(src, "w", encoding="utf-8") as f:
+            f.write(html)
+        prof = os.path.join(work, "profil")
+        os.makedirs(prof)
+        env = dict(os.environ, HOME=work, XDG_CONFIG_HOME=work, XDG_CACHE_HOME=work)
+        args = cmd + ["--headless", "--no-sandbox", "--disable-gpu", "--disable-dev-shm-usage",
+                      "--disable-extensions", "--no-first-run", "--no-default-browser-check",
+                      "--disable-background-networking", "--disable-sync", "--disable-component-update",
+                      "--disable-default-apps", "--disable-breakpad", "--mute-audio", "--hide-scrollbars",
+                      "--host-resolver-rules=MAP * ~NOTFOUND",
+                      f"--user-data-dir={prof}", "--no-pdf-header-footer", f"--print-to-pdf={out_pdf}",
+                      Path(src).resolve().as_uri()]
+        kw: dict[str, Any] = {"start_new_session": True} if os.name != "nt" else {}
+        proc = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, **kw)
+        try:
+            _, err = proc.communicate(timeout=timeout or PDF_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name != "nt":
+                    os.killpg(proc.pid, 9)
+                else:
+                    proc.kill()
+            except OSError:
+                pass
+            proc.communicate()
+            return "Chromium melewati batas waktu"
+        try:
+            with open(out_pdf, "rb") as f:
+                ok = f.read(5) == b"%PDF-"
+        except OSError:
+            ok = False
+        if not ok:
+            tail = (err or b"").decode("utf-8", "replace").strip().splitlines()[-1:] or [f"kode keluar {proc.returncode}"]
+            return "Chromium gagal: " + tail[0][:160]
+        return None
+    except OSError as exc:
+        return f"Chromium gagal dijalankan: {exc}"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1012,8 +1609,8 @@ def build_export(t0: float, t1: float, cats: list[str], fmts: list[str], split: 
     part_summaries = []
     stage = tempfile.mkdtemp(prefix="garda_stage_", dir=os.path.dirname(out_path) or TMP_DIR)
     try:
-        _build_files(stage, root, parts, cats, fmts, split, tel_res, created, label,
-                     manifest_files, overall, part_summaries)
+        extra = _build_files(stage, root, parts, cats, fmts, split, tel_res, created, label,
+                             manifest_files, overall, part_summaries)
         overall_res = overall.result()
         manifest = {
             "producer": "garda-iot", "tool": "garda_reports", "version": VERSION,
@@ -1026,6 +1623,7 @@ def build_export(t0: float, t1: float, cats: list[str], fmts: list[str], split: 
                        "dataset": os.path.basename(CSV_FILE)},
             "file": [{k: m[k] for k in ("path", "rows", "bytes", "sha256")} for m in manifest_files],
             "ringkasan": overall_res["kpi"],
+            "pdf": extra["pdf"],
         }
         mbytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8")
         sums = "".join(f"{m['sha256']}  {m['path'][len(root) + 1:]}\n" for m in manifest_files)
@@ -1039,12 +1637,15 @@ def build_export(t0: float, t1: float, cats: list[str], fmts: list[str], split: 
     finally:
         import shutil
         shutil.rmtree(stage, ignore_errors=True)
-    return {"root": root, "parts": len(parts), "files": len(manifest_files) + 2, "kpi": overall_res["kpi"]}
+    return {"root": root, "parts": len(parts), "files": len(manifest_files) + 2, "kpi": overall_res["kpi"],
+            "pdf": extra["pdf"]}
 
 
 def _build_files(stage, root, parts, cats, fmts, split, tel_res, created, label,
                  manifest_files, overall, part_summaries):
     t0, t1 = parts[0][0], parts[-1][1]
+    pdf = {"dibuat": False, "file": None, "alasan": None, "detik": None}
+    main_res = None
     if True:
         for a, b in parts:
             pdir = f"{root}/{part_name(a, b)}/" if len(parts) > 1 else f"{root}/"
@@ -1176,6 +1777,7 @@ def _build_files(stage, root, parts, cats, fmts, split, tel_res, created, label,
 
             # --- ringkasan per bagian ---
             res = summ.result()
+            main_res = res
             part_summaries.append({"bagian": part_name(a, b), "dari": fmt_local(a), "sampai": fmt_local(b),
                                    "kpi": res["kpi"], "telemetri_sampel": res["telemetri"]["sampel"]})
             meta = {"dibuat": created, "paket": label or root, "kategori": cats}
@@ -1213,16 +1815,47 @@ def _build_files(stage, root, parts, cats, fmts, split, tel_res, created, label,
                 manifest_files.append({"path": f"{root}/{name}", "rows": None, "bytes": w.size,
                                        "sha256": w.sha.hexdigest()})
 
+        # --- PDF A4 laporan utama ---
+        if "html" in fmts:
+            if not PDF_ENABLED:
+                pdf["alasan"] = "dimatikan (GARDA_REPORTS_PDF=0)"
+            else:
+                pdf_res = main_res if len(parts) == 1 else overall_res
+                pdf_name = "laporan.pdf" if len(parts) == 1 else "LAPORAN_SELURUH_PERIODE.pdf"
+                meta = {"dibuat": created, "paket": label or root, "kategori": cats}
+                tmp_pdf = os.path.join(stage, "_laporan_tmp.pdf")
+                t_pdf = time.time()
+                why = html_to_pdf(render_report_html(pdf_res, meta, for_pdf=True), tmp_pdf)
+                pdf["detik"] = round(time.time() - t_pdf, 1)
+                if why is None:
+                    w = _HashingWriter(stage, f"{root}/{pdf_name}")
+                    with open(tmp_pdf, "rb") as f:
+                        for chunk in iter(lambda: f.read(262144), b""):
+                            w.write(chunk)
+                    w.close()
+                    manifest_files.append({"path": f"{root}/{pdf_name}", "rows": None, "bytes": w.size,
+                                           "sha256": w.sha.hexdigest()})
+                    pdf.update(dibuat=True, file=pdf_name)
+                else:
+                    pdf["alasan"] = why
+                try:
+                    os.unlink(tmp_pdf)
+                except OSError:
+                    pass
+
         readme = README_TEXT.format(
             dari=fmt_local(t0), sampai=fmt_local(t1), zona=TZ_NAME, dibuat=created,
             bagian=len(parts), pecah=SPLITS[split]["label"],
             kategori=", ".join(CATEGORIES[c]["label"] for c in cats) or "-",
-            format=", ".join(fmts), tel=tel_res).encode("utf-8")
+            format=", ".join(fmts), tel=tel_res,
+            pdf=("ya (" + pdf["file"] + ")") if pdf["dibuat"] else ("tidak - " + (pdf["alasan"] or "format Laporan tidak dipilih"))
+        ).encode("utf-8")
         w = _HashingWriter(stage, f"{root}/BACA_SAYA.txt")
         w.write(readme)
         w.close()
         manifest_files.append({"path": f"{root}/BACA_SAYA.txt", "rows": None, "bytes": w.size,
                                "sha256": w.sha.hexdigest()})
+    return {"pdf": pdf}
 
 
 README_TEXT = """GARDA-IoT · paket laporan & log
@@ -1233,10 +1866,13 @@ Dibuat    : {dibuat} {zona}
 Dipecah   : {pecah} ({bagian} bagian)
 Kategori  : {kategori}
 Format    : {format}   (telemetri: {tel})
+PDF A4    : {pdf}
 
 Isi tiap folder bagian
 ----------------------
-laporan.html      Laporan siap baca/cetak (buka di browser, Ctrl+P -> Simpan sebagai PDF).
+laporan.html      Laporan siap baca (buka di browser; Ctrl+P untuk mencetak).
+laporan.pdf       Laporan yang sama dalam PDF A4 (dibuat otomatis di Pi bila Chromium tersedia).
+                  Bila dipecah: LAPORAN_SELURUH_PERIODE.html/.pdf di folder utama.
 ringkasan.json    Angka yang sama dengan laporan, untuk diolah ulang.
 <kategori>.csv    Tabel untuk Excel/pandas. Field yang tidak punya kolom sendiri
                   ada di kolom detail_json (tidak ada data yang dibuang).
@@ -1478,6 +2114,7 @@ def create_app():
         resp.headers["Content-Length"] = str(size)
         resp.headers["X-Garda-Parts"] = str(res["parts"])
         resp.headers["X-Garda-Seconds"] = f"{took:.1f}"
+        resp.headers["X-Garda-PDF"] = "ya" if res["pdf"]["dibuat"] else "tidak"
         return resp
 
     return app

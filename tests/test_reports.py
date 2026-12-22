@@ -111,7 +111,7 @@ def make_data(d):
 def load(folder, d, tmp):
     os.environ.update(GARDA_ENV_FILE="/nonexistent", GARDA_LOG_DIR=d,
                       GARDA_CSV_FILE=os.path.join(d, "dataset.csv"), GARDA_REPORTS_TMP=tmp,
-                                            GARDA_REPORTS_MIN_FREE_MB="1")
+                                            GARDA_REPORTS_MIN_FREE_MB="1", GARDA_REPORTS_PDF="0")
     spec = importlib.util.spec_from_file_location("garda_reports", os.path.join(folder, "garda_reports.py"))
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
@@ -203,6 +203,21 @@ def main():
         check("<script" not in html.lower(), "laporan HTML tanpa script")
         check("=HYPERLINK(&quot;" in html or "=HYPERLINK(&#34;" in html or "HYPERLINK(\"" not in html,
               "isi laporan HTML di-escape")
+        # --- laporan R3 (editorial, A4) ---
+        check("Dua puluh empat jam" in html and "di tepi jaringan" in html, "R3: judul sesuai durasi 24 jam")
+        check("size:A4" in html and "@page" in html, "R3: CSS cetak A4")
+        for part in ("Seberapa cepat sistem bereaksi", "Catatan insiden", "Lampiran: angka lengkap",
+                     "Pemetaan ancaman", "Catatan metodologi", "class=\"clock\"", "class=\"strip\""):
+            check(part in html, f"R3: bagian '{part}' ada")
+        check("fonts.googleapis.com" in html, "R3: HTML layar memuat font web (opsional)")
+        act = summ["aktivitas"]
+        check(act["ember_detik"] == 900 and len(act["n"]) == 96, "R3: strip 24 jam = 96 ember 15 menit")
+        check(sum(act["n"]) == n_tel, f"R3: strip menghitung semua sampel ({sum(act['n'])} = {n_tel})")
+        check(sum(1 for x in act["serangan"] if x) == 4, "R3: 4 ember berisi serangan")
+        check(all(i.get("terkonfirmasi_unix") for i in summ["insiden"]), "R3: waktu konfirmasi unix tersedia")
+        check(man.get("pdf", {}).get("dibuat") is False and "dimatikan" in (man["pdf"].get("alasan") or ""),
+              "PDF dimatikan lewat GARDA_REPORTS_PDF=0 tercatat di manifest")
+        check(f"{root}/laporan.pdf" not in names, "tanpa PDF bila dimatikan")
 
         # --- ekspor dipecah per hari, telemetri per menit ---
         out2 = os.path.join(work, "b.zip")
@@ -218,6 +233,73 @@ def main():
         n_day2 = sum(1 for x in tel if T0 + 86400 <= x["timestamp_unix"] < T0 + 2 * 86400)
         check(total == n_day2, f"agregasi per menit tidak kehilangan sampel ({total} = {n_day2})")
         check(len(agg) - 1 < 1440, "menit dalam jeda 30 menit tidak dibuat-buat")
+
+        # --- teks & ukuran laporan ---
+        check(g.durasi_kata(8 * 3600) == "Delapan jam" and g.durasi_kata(7 * 86400) == "Tujuh hari"
+              and g.durasi_kata(30 * 86400) == "Tiga puluh hari" and g.durasi_kata(5400) == "1,5 jam",
+              "judul durasi: 8 jam / 7 hari / 30 hari / 1,5 jam")
+        check(g.jenis_laporan(86400) == "LAPORAN HARIAN" and g.jenis_laporan(8 * 3600) == "LAPORAN SHIFT"
+              and g.jenis_laporan(5000) == "LAPORAN SOC", "jenis laporan dari durasi")
+        check(g.activity_step(30 * 86400) == 21600 and g.activity_step(93 * 86400) == 86400
+              and g.activity_step(3600) == 60, "lebar ember strip: 30 hari = 6 jam, 93 hari = 1 hari")
+        check(g._id_num(16456, 0) == "16.456" and g._id_num(99.9, 1) == "99,9", "format angka Indonesia")
+        quiet = g.Summary(T0 + 3600, T0 + 3 * 3600)
+        for ts, line in g.iter_lines(os.path.join(d, "telemetry.jsonl"), T0 + 3600, T0 + 3 * 3600):
+            quiet.add_telemetry(ts, json.loads(line))
+        qh = g.render_report_html(quiet.result(), {"dibuat": "x", "paket": "p", "kategori": []}, for_pdf=True)
+        check("Tidak ada serangan DoS yang terkonfirmasi" in qh and "Dua jam" in qh, "laporan periode tanpa serangan")
+        check("fonts.googleapis.com" not in qh, "HTML untuk PDF tidak memuat sumber online")
+
+        # --- PDF A4 (Chromium tiruan: cepat, tanpa browser asli) ---
+        fake = os.path.join(work, "fake_chromium.py")
+        with open(fake, "w") as f:
+            f.write("import sys, time, urllib.parse, urllib.request\n"
+                    "a = sys.argv[1:]\n"
+                    "mode = open(sys.argv[0] + '.mode').read().strip()\n"
+                    "if mode == 'lambat': time.sleep(20)\n"
+                    "if mode == 'gagal': sys.stderr.write('crash palsu\\n'); sys.exit(1)\n"
+                    "src = urllib.request.url2pathname(urllib.parse.urlparse(a[-1]).path)\n"
+                    "html = open(src, encoding='utf-8').read()\n"
+                    "assert 'fonts.googleapis' not in html and '--no-sandbox' in a and '--headless' in a\n"
+                    "out = [x.split('=', 1)[1] for x in a if x.startswith('--print-to-pdf=')][0]\n"
+                    "open(out, 'wb').write(b'%PDF-1.4\\n% tiruan\\n' + html[:64].encode())\n")
+
+        def fake_mode(m):
+            with open(fake + ".mode", "w") as f:
+                f.write(m)
+        g.PDF_ENABLED, g.CHROMIUM_CMD = True, [sys.executable, fake]
+        fake_mode("ok")
+        out3 = os.path.join(work, "c.zip")
+        r3 = g.build_export(T0, T0 + 86400, ["insiden"], ["csv", "html"], "none", "raw", out3)
+        z3, root3, names3, sums3, bad3 = zip_files(out3)
+        check(f"{root3}/laporan.pdf" in names3 and "laporan.pdf" in sums3 and not bad3,
+              "PDF A4 masuk paket + SHA256SUMS")
+        check(z3.read(f"{root3}/laporan.pdf")[:5] == b"%PDF-" and r3["pdf"]["dibuat"], "PDF valid, status tercatat")
+        check("laporan.pdf" in z3.read(f"{root3}/BACA_SAYA.txt").decode(), "BACA_SAYA menjelaskan PDF")
+        out4 = os.path.join(work, "d.zip")
+        g.build_export(T0, T0 + 2 * 86400, ["insiden"], ["html"], "24h", "raw", out4)
+        z4, root4, names4, _, bad4 = zip_files(out4)
+        check(f"{root4}/LAPORAN_SELURUH_PERIODE.pdf" in names4 and not bad4
+              and not [n for n in names4 if n.endswith("/2026-12-21/laporan.pdf")],
+              "paket dipecah: satu PDF untuk seluruh periode")
+        fake_mode("gagal")
+        out5 = os.path.join(work, "e.zip")
+        r5 = g.build_export(T0, T0 + 86400, ["insiden"], ["csv", "html"], "none", "raw", out5)
+        z5, root5, names5, _, bad5 = zip_files(out5)
+        man5 = json.loads(z5.read(f"{root5}/manifest.json"))
+        check(not bad5 and f"{root5}/laporan.html" in names5 and f"{root5}/laporan.pdf" not in names5
+              and man5["pdf"]["dibuat"] is False and "Chromium gagal" in man5["pdf"]["alasan"],
+              "Chromium gagal: paket tetap utuh tanpa PDF, alasan tercatat")
+        fake_mode("lambat")
+        why = g.html_to_pdf("<p>x</p>", os.path.join(work, "x.pdf"), timeout=2)
+        check(why is not None and "batas waktu" in why, "Chromium macet dihentikan setelah batas waktu")
+        if os.environ.get("GARDA_TEST_REAL_PDF") == "1":          # opsional: Chromium asli (di Pi)
+            g.CHROMIUM_CMD = None
+            real = os.path.join(work, "asli.pdf")
+            why = g.html_to_pdf(html.replace("fonts.googleapis.com", "x.invalid"), real)
+            check(why is None and open(real, "rb").read(5) == b"%PDF-", f"Chromium asli mencetak PDF ({why})")
+        g.PDF_ENABLED, g.CHROMIUM_CMD = False, None
+        check(not [n for n in os.listdir(tmp) if n.startswith("garda_pdf_")], "folder sementara PDF dibersihkan")
 
         # --- validasi masukan ---
         for args, why in (((T0 + 10, T0), ["insiden"], ["csv"]), "akhir sebelum awal"), \

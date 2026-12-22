@@ -27,8 +27,10 @@ Nice=15
 CPUSchedulingPolicy=batch
 IOSchedulingClass=idle
 CPUQuota=60%
-MemoryMax=400M
-TasksMax=32
+# PDF A4 dicetak Chromium headless (proses anak, sekali per unduhan):
+# butuh ruang thread & memori lebih besar dari layanan Python saja.
+MemoryMax=1G
+TasksMax=160
 
 NoNewPrivileges=yes
 PrivateTmp=yes

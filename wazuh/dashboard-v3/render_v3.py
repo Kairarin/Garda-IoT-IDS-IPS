@@ -21,7 +21,7 @@ SHOTS = os.path.join(OUT, "shots")
 VEGA = os.path.join(HERE, "..", "render", "node_modules", "vega", "build", "vega.min.js")
 FONTS = os.path.abspath(os.path.join(HERE, "..", "fonts")).replace("\\", "/")
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-SSH = ["ssh", "-o", "BatchMode=yes", "zidan@192.168.1.78"]
+SSH = ["ssh", "-o", "BatchMode=yes", os.environ.get("GARDA_WAZUH_SSH", "zidan@192.168.1.78")]
 
 REMOTE = r'''
 import json, subprocess, sys

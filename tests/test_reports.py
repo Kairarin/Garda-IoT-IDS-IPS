@@ -111,8 +111,7 @@ def make_data(d):
 def load(folder, d, tmp):
     os.environ.update(GARDA_ENV_FILE="/nonexistent", GARDA_LOG_DIR=d,
                       GARDA_CSV_FILE=os.path.join(d, "dataset.csv"), GARDA_REPORTS_TMP=tmp,
-                      GARDA_DASHBOARD_ALLOWED_NETS="192.168.0.0/16,100.64.0.0/10",
-                      GARDA_REPORTS_MIN_FREE_MB="1")
+                                            GARDA_REPORTS_MIN_FREE_MB="1")
     spec = importlib.util.spec_from_file_location("garda_reports", os.path.join(folder, "garda_reports.py"))
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
@@ -235,9 +234,13 @@ def main():
         # --- HTTP ---
         app = g.create_app()
         c = app.test_client()
-        lan = {"REMOTE_ADDR": "192.168.1.50"}
+        lan = {"REMOTE_ADDR": "100.65.246.32"}          # laptop lewat Tailscale
         check(c.get("/healthz").status_code == 200, "/healthz terbuka (untuk cek service)")
         check(c.get("/api/info", environ_base={"REMOTE_ADDR": "8.8.8.8"}).status_code == 403, "IP publik ditolak")
+        check(c.get("/api/export?preset=1h&cats=insiden&fmt=csv", environ_base={"REMOTE_ADDR": "192.168.1.50"})
+              .status_code == 403, "perangkat lain di WiFi (LAN) ditolak secara default")
+        r = c.get("/", environ_base={"REMOTE_ADDR": "192.168.1.50"})
+        check(r.status_code == 403 and b"Tailscale" in r.get_data(), "halaman menjelaskan harus lewat Tailscale")
         check(c.get("/api/info", environ_base={"REMOTE_ADDR": "127.0.0.1"}).status_code == 403,
               "loopback ditolak (jalur tunnel)")
         check(c.get("/api/info", environ_base=lan, headers={"X-Forwarded-For": "1.2.3.4"}).status_code == 403,

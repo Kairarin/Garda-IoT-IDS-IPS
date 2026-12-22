@@ -321,7 +321,7 @@ cat <<DONE
 ------------------------------------------------------------------
  Tampilan terminal live : garda-monitor
  Dashboard web          : http://192.168.1.19:5000/garda/dashboard
- Laporan & Log (unduh)  : http://192.168.1.19:5080/
+ Laporan & Log (unduh)  : http://<IP Tailscale Pi>:5080/  (hanya lewat Tailscale)
  Uji serangan           : cd $LIVE_DIR && sudo ip netns exec ids-attacker $PY dos_attack.py
  Uji putus-sambung      : ... dos_attack.py --pulse 15:10 --duration 120
  Reset riwayat pelaku   : garda-reset-ips   (antar-run eksperimen; cek: garda-reset-ips --status)

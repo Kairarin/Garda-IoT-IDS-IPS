@@ -101,8 +101,10 @@ TZ_NAME = cfg("GARDA_REPORTS_TZ_NAME", "WIB")
 TZ = timezone(timedelta(hours=TZ_OFFSET_HOURS))
 ALLOWED_NETS = [
     ipaddress.ip_network(x.strip(), strict=False)
-    for x in cfg("GARDA_DASHBOARD_ALLOWED_NETS",
-                 "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10").split(",")
+    # Default HANYA Tailscale: tanpa login, jadi perangkat lain di WiFi rumah/kantor
+    # tidak boleh mengunduh log keamanan dan dataset. Loopback juga tidak (jalur
+    # tunnel, temuan L5). Tambah jaringan lain lewat GARDA_REPORTS_ALLOWED_NETS.
+    for x in cfg("GARDA_REPORTS_ALLOWED_NETS", "100.64.0.0/10").split(",")
     if x.strip()
 ]
 PROXY_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "Ngrok-Trace-Id", "X-Forwarded-Host")
@@ -1323,6 +1325,18 @@ def info() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def tailscale_ip() -> str | None:
+    """IPv4 Tailscale Pi (untuk pesan akses ditolak); None bila tidak ada."""
+    try:
+        import subprocess
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", "tailscale0"], capture_output=True,
+                             text=True, timeout=3).stdout
+        m = re.search(r"inet ([0-9.]+)/", out)
+        return m.group(1) if m else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def create_app():
     from flask import Flask, Response, jsonify, request, send_file
 
@@ -1350,7 +1364,15 @@ def create_app():
         if request.path == "/healthz":
             return None
         if not allowed():
-            return jsonify({"error": "hanya dari jaringan lokal / Tailscale"}), 403
+            ts_ip = tailscale_ip() or "<IP Tailscale Pi>"
+            msg = ("Halaman Laporan & Log hanya bisa dibuka lewat Tailscale. Nyalakan Tailscale "
+                   "di perangkat ini, lalu buka http://%s:%d/" % (ts_ip, PORT))
+            if request.path == "/":
+                return ("<!doctype html><meta charset=utf-8><title>GARDA</title>"
+                        "<body style='background:#0a0d13;color:#dbe4f0;font:15px system-ui;padding:40px'>"
+                        "<h2>Akses ditolak</h2><p>%s</p></body>" % msg, 403,
+                        {"Content-Type": "text/html; charset=utf-8"})
+            return jsonify({"error": msg}), 403
         return None
 
     @app.after_request

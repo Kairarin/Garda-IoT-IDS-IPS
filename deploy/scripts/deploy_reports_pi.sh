@@ -125,15 +125,15 @@ ok "garda-reports berjalan"
 IDS_NOW="$(systemctl is-active garda-ids.service 2>/dev/null || true)"
 [ "$IDS_NOW" = "$IDS_WAS_ACTIVE" ] && ok "garda-ids tetap $IDS_NOW" || warn "status garda-ids berubah: $IDS_WAS_ACTIVE -> $IDS_NOW"
 
-LAN_IP="$(ip -4 -o addr show scope global 2>/dev/null | awk '$2!~/^(tailscale|ids|veth)/{sub(/\/.*/,"",$4);print $4;exit}')"
 TS_IP="$(ip -4 -o addr show tailscale0 2>/dev/null | awk '{sub(/\/.*/,"",$4);print $4;exit}')"
 cat <<DONE
 
 ==================================================================
  LAPORAN & LOG TERPASANG
 ------------------------------------------------------------------
- LAN        : http://${LAN_IP:-<IP Pi>}:$PORT/
- Tailscale  : http://${TS_IP:-<IP Tailscale Pi>}:$PORT/
+ Alamat     : http://${TS_IP:-<IP Tailscale Pi>}:$PORT/   (hanya lewat Tailscale)
+ LAN/WiFi   : ditolak (tanpa login). Buka akses LAN hanya bila perlu:
+              GARDA_REPORTS_ALLOWED_NETS=100.64.0.0/10,192.168.1.0/24 di garda.env
  Dashboard  : tombol "Laporan & Log" di /garda/dashboard
  Status     : systemctl status garda-reports
  ROLLBACK   : sudo bash $B/rollback.sh

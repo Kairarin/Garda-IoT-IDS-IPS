@@ -4,7 +4,7 @@ Ada dua jalur. Keduanya hanya membaca data; deteksi dan blokir tidak terganggu.
 
 | | Layanan Laporan & Log di Pi (utama) | Wazuh Dashboard (pelengkap) |
 |---|---|---|
-| Alamat | `http://<IP Pi>:5080/` atau tombol **Laporan & Log** di dashboard Pi | `https://localhost:8443` / `https://100.95.135.96` |
+| Alamat | `http://100.67.145.12:5080/` (IP Tailscale Pi), atau tombol **Laporan & Log** di dashboard Pi bila dashboard dibuka lewat Tailscale | `https://localhost:8443` / `https://100.95.135.96` |
 | Sumber | `/var/log/garda-iot/*.jsonl` (+ hasil rotasi) dan dataset CSV | indeks `wazuh-alerts-*` |
 | Jam | jam Raspberry Pi | jam VM Wazuh (pernah tertinggal saat laptop tidur) |
 | Batas | 93 hari per unduhan, 400 bagian | CSV Reporting maks. 10.000 baris |
@@ -41,7 +41,8 @@ awal serangan uji→deteksi/blokir), daftar insiden, run uji, ketersediaan telem
 tingkat salah tebak ML per sampel, distribusi state, jumlah event, pemetaan MITRE ATT&CK/D3FEND,
 catatan metodologi. Cetak ke PDF dari browser (Ctrl+P).
 
-**Keamanan**: hanya dari jaringan privat/Tailscale (`GARDA_DASHBOARD_ALLOWED_NETS`), menolak
+**Keamanan**: tanpa login, jadi default HANYA dari Tailscale (100.64.0.0/10). Perangkat lain di WiFi
+rumah/kantor dan loopback ditolak. Menambah jaringan: `GARDA_REPORTS_ALLOWED_NETS` di garda.env. Menolak
 permintaan lewat proxy/tunnel, satu ekspor dalam satu waktu, menolak bila disk Pi < 512 MB,
 CSV dinetralkan dari formula Excel. Service berjalan dengan prioritas CPU dan disk rendah.
 

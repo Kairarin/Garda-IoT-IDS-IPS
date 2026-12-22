@@ -72,6 +72,14 @@ RESET_BIN = "/usr/local/bin/garda-reset-ips"
 TZ_LOCAL = timezone(timedelta(hours=7))
 DEFAULT_ATTACK_SECONDS = 80.0          # durasi bawaan dos_attack.py
 
+# Skrip serangan yang bisa diulang. Bawaan tetap dos_attack.py sehingga
+# perilaku lama tidak berubah; --attack memilih jenis trafik lain.
+ATTACK_SCRIPTS = {
+    "dos": "dos_attack.py",
+    "syn": "syn_flood.py",
+    "slowloris": "slowloris.py",
+}
+
 # Event yang berarti ada campur tangan selama run (run tidak sah).
 INTERFERING = {"OFFENDER_RESET", "UNBLOCK_APPLIED", "CASE_INTERRUPTED_BY_RESTART",
                "AUTO_BLOCK_FAILED", "IGNORE_APPLIED", "IGNORE_REQUEST",
@@ -112,9 +120,14 @@ def stamp():
 # ---------------------------------------------------------------------------
 
 def judge_run(run_id, events, tel, meta, expect_duration=DEFAULT_ATTACK_SECONDS,
-              expect_block=60, duration_tol=2.0, min_esp32_quiet=10.0, min_quiet=5.0):
+              expect_block=60, duration_tol=2.0, min_esp32_quiet=10.0, min_quiet=5.0,
+              require_block=True):
     """events/tel: list dict dengan 'timestamp_unix', urut waktu.
-    Mengembalikan dict: valid, reasons, metrik waktu."""
+    Mengembalikan dict: valid, reasons, metrik waktu.
+
+    require_block=False dipakai untuk perekaman dataset dengan IPS dimatikan
+    (GARDA_IPS_ENABLED=false): run tetap dinilai dari jendela label, kondisi
+    awal bersih, dan durasi, tetapi tidak wajib ada DOS_CONFIRMED/AUTO_BLOCK."""
     reasons = []
     res = {"run_id": run_id, "valid": False, "reasons": reasons, "start": None, "end": None}
     ev = sorted((e for e in events if fnum(e.get("timestamp_unix")) is not None),
@@ -190,10 +203,11 @@ def judge_run(run_id, events, tel, meta, expect_duration=DEFAULT_ATTACK_SECONDS,
                      and r.get("xgb_prediction") == "dos"), None)
     res["first_ml_s"] = rnd(float(first_ml["timestamp_unix"]) - s) if first_ml else None
     res["confirmed_s"] = rnd(float(conf["timestamp_unix"]) - s) if conf else None
-    if conf is None:
+    if require_block and conf is None:
         reasons.append("tidak ada DOS_CONFIRMED")
     if ab is None:
-        reasons.append("tidak ada AUTO_BLOCK")
+        if require_block:
+            reasons.append("tidak ada AUTO_BLOCK")
         res.update(auto_block_s=None, strike=None, block_s=None, path=None)
     else:
         strike = fnum(ab.get("offender_strike"))
@@ -204,9 +218,9 @@ def judge_run(run_id, events, tel, meta, expect_duration=DEFAULT_ATTACK_SECONDS,
         res.update(auto_block_s=rnd(float(ab["timestamp_unix"]) - s),
                    strike=int(strike) if strike is not None else None,
                    block_s=int(block) if block is not None else None, path=path)
-        if strike != 1 or block != expect_block:
+        if require_block and (strike != 1 or block != expect_block):
             reasons.append(f"blokir ke-{res['strike']} ({res['block_s']} dtk), bukan blokir pertama {expect_block} dtk")
-        if path == "memori_pelaku":
+        if require_block and path == "memori_pelaku":
             reasons.append(f"Auto Block lewat memori pelaku berulang (ips_counter {int(ipc)} < {int(thr)})")
     bad = sorted({e.get("event_name") for e in during
                   if e.get("event_name") in INTERFERING and e is not start_ev})
@@ -225,6 +239,7 @@ class PiEnv:
         self.events_path = os.path.join(log_dir, "events.jsonl")
         self.tel_path = os.path.join(log_dir, "telemetry.jsonl")
         self.live_dir = live_dir
+        self.attack_script = "dos_attack.py"   # diubah oleh --attack
 
     # waktu
     def now(self):
@@ -369,7 +384,7 @@ class PiEnv:
 
     def spawn_attack(self, extra):
         cmd = ["ip", "netns", "exec", NETNS, os.path.join(self.live_dir, "venv", "bin", "python"), "-u",
-               os.path.join(self.live_dir, "dos_attack.py"), "--yes"] + list(extra)
+               os.path.join(self.live_dir, self.attack_script), "--yes"] + list(extra)
         proc = subprocess.Popen(cmd, cwd=self.live_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, bufsize=1)
         q = queue.Queue()
@@ -414,6 +429,9 @@ class Batch:
         self.last_end = None
         self.rows = []
         self._tel_off = None
+        self.no_block = getattr(args, "no_block", False)
+        self.attack_script = ATTACK_SCRIPTS.get(getattr(args, "attack", "dos"), "dos_attack.py")
+        self.env.attack_script = self.attack_script
         self.expect_duration = DEFAULT_ATTACK_SECONDS
         if "--duration" in self.extra:
             try:
@@ -445,16 +463,18 @@ class Batch:
         else:
             new, self._tel_off = env.tail_telemetry(self._tel_off)
         recent = new + [tel]
-        if any(r.get("block_active") is True for r in recent):
+        if not self.no_block and any(r.get("block_active") is True for r in recent):
             problems.append("blokir aktif")
         flow = max((fnum(r.get("flow_pps")) or 0.0) for r in recent)
         if flow >= 1.0:
             problems.append(f"trafik penguji {flow:.1f} pps")
-        nft = env.nft_blocked()
-        if nft is None:
-            problems.append("set nft blocked_attackers tidak terbaca")
-        elif nft and "blokir aktif" not in problems:
-            problems.append("blokir aktif")
+        if not self.no_block:
+            # Saat IPS dimatikan untuk perekaman dataset, set blokir tidak relevan.
+            nft = env.nft_blocked()
+            if nft is None:
+                problems.append("set nft blocked_attackers tidak terbaca")
+            elif nft and "blokir aktif" not in problems:
+                problems.append("blokir aktif")
         socks = env.leftover_sockets()
         if socks is None:
             problems.append("koneksi namespace penguji tidak terbaca")
@@ -581,19 +601,20 @@ class Batch:
             row.update(sah="tidak", alasan="dibatalkan: kondisi tidak tenang, tidak ada serangan")
             self.record(row)
             raise Stop(row["alasan"])
-        tries, err = self.reset(n)
-        row["reset_percobaan"] = tries
-        if err is None:
-            err = self.verify_after_reset()
-        if err:
-            row.update(sah="tidak", alasan=f"dibatalkan: {err}; tidak ada serangan")
-            self.record(row)
-            raise Stop(row["alasan"])
-        # Reset tidak membuat trafik; cek ulang singkat sebelum menyerang.
-        if not self.wait_quiet(a.settle, 120, f"Run {n} (setelah reset)") or self.verify_after_reset():
-            row.update(sah="tidak", alasan="dibatalkan: kondisi berubah setelah reset; tidak ada serangan")
-            self.record(row)
-            raise Stop(row["alasan"])
+        if not self.no_block:
+            tries, err = self.reset(n)
+            row["reset_percobaan"] = tries
+            if err is None:
+                err = self.verify_after_reset()
+            if err:
+                row.update(sah="tidak", alasan=f"dibatalkan: {err}; tidak ada serangan")
+                self.record(row)
+                raise Stop(row["alasan"])
+            # Reset tidak membuat trafik; cek ulang singkat sebelum menyerang.
+            if not self.wait_quiet(a.settle, 120, f"Run {n} (setelah reset)") or self.verify_after_reset():
+                row.update(sah="tidak", alasan="dibatalkan: kondisi berubah setelah reset; tidak ada serangan")
+                self.record(row)
+                raise Stop(row["alasan"])
         # Mulai tepat saat IDS NORMAL dan K=0, supaya tidak ada curi start.
         if not self.wait_ids_normal(60):
             row.update(sah="tidak", alasan="dibatalkan: IDS tidak kembali NORMAL (K=0) dalam 60 dtk; tidak ada serangan")
@@ -602,7 +623,7 @@ class Batch:
         st = env.status() or {}
         rule = (st.get("ips_extend_rule") or {}).get("consecutive_samples")
         log_path = os.path.join(self.out_dir, f"run{n:02d}.log")
-        env.say(f"Run {n}: serangan dimulai (dos_attack.py, parameter bawaan{' + ' + ' '.join(self.extra) if self.extra else ''}).")
+        env.say(f"Run {n}: serangan dimulai ({self.attack_script}, parameter bawaan{' + ' + ' '.join(self.extra) if self.extra else ''}).")
         run_id, interrupted, rc = self.attack(n, log_path)
         self.last_end = env.now()
         row.update(run_id=run_id or "", aturan_perpanjangan=rule, log=os.path.basename(log_path))
@@ -630,7 +651,8 @@ class Batch:
         for _ in range(10 if settle else 1):
             env.sleep(1.0)
             res = judge_run(run_id, env.events_since(off), env.telemetry_since(off), env.run_meta(run_id),
-                            expect_duration=self.expect_duration, expect_block=self.a.expect_block)
+                            expect_duration=self.expect_duration, expect_block=self.a.expect_block,
+                            require_block=not self.no_block)
             if res["end"] is not None:
                 break
         reasons = list(res["reasons"])
@@ -755,6 +777,11 @@ def parse_args(argv):
     p.add_argument("--expect-block", type=float, default=60, help="blokir pertama yang diharapkan (bawaan 60)")
     p.add_argument("--expect-duration", type=float, default=DEFAULT_ATTACK_SECONDS,
                    help="durasi serangan yang diharapkan untuk --audit (bawaan 80)")
+    p.add_argument("--attack", choices=sorted(ATTACK_SCRIPTS), default="dos",
+                   help="skrip serangan: dos (bawaan), syn, slowloris")
+    p.add_argument("--no-block", action="store_true",
+                   help="mode dataset: IPS dimatikan di server (GARDA_IPS_ENABLED=false), "
+                        "lewati reset IPS, run tidak wajib ada AUTO_BLOCK")
     p.add_argument("--poll", type=float, default=2, help=argparse.SUPPRESS)
     p.add_argument("--out-dir", default="", help="folder hasil (baru); bawaan ~/ids_server/batches/<waktu>")
     p.add_argument("--yes", "-y", action="store_true", help="tanpa menekan ENTER")
@@ -786,9 +813,12 @@ def main(argv=None, env=None):
     env = env or PiEnv()
     if env.__class__ is PiEnv:
         if os.geteuid() != 0:
-            sys.exit("Jalankan dengan sudo (dos_attack.py berjalan di namespace ids-attacker).")
-        for path in (RESET_BIN, os.path.join(LIVE_DIR, "dos_attack.py"),
-                     os.path.join(LIVE_DIR, "venv", "bin", "python")):
+            sys.exit("Jalankan dengan sudo (skrip serangan berjalan di namespace ids-attacker).")
+        needed = [os.path.join(LIVE_DIR, ATTACK_SCRIPTS[args.attack]),
+                  os.path.join(LIVE_DIR, "venv", "bin", "python")]
+        if not args.no_block:
+            needed.append(RESET_BIN)   # mode dataset (--no-block) tidak mereset IPS
+        for path in needed:
             if not os.path.exists(path):
                 sys.exit(f"Tidak ada {path}")
         if not ESP32_IP:
@@ -816,9 +846,13 @@ def main(argv=None, env=None):
     print(" GARDA · pengulangan run DoS")
     print("=" * 65)
     print(f" Jumlah run      : {args.runs}" + (f" (berhenti setelah {args.sah} run sah)" if args.sah else ""))
-    print(f" Serangan        : dos_attack.py parameter bawaan{(' + ' + ' '.join(extra)) if extra else ''}")
-    print(f" Sebelum tiap run: tenang {args.quiet:g} dtk, jeda >= {args.gap:g} dtk, lalu garda-reset-ips")
-    print(f"                   (serangan dibatalkan bila blokir berikutnya bukan {args.expect_block:g} dtk)")
+    print(f" Serangan        : {ATTACK_SCRIPTS[args.attack]} parameter bawaan{(' + ' + ' '.join(extra)) if extra else ''}")
+    if args.no_block:
+        print(f" Mode            : dataset (IPS mati), tanpa reset IPS, tidak wajib AUTO_BLOCK")
+        print(f" Sebelum tiap run: tenang {args.quiet:g} dtk, jeda >= {args.gap:g} dtk")
+    else:
+        print(f" Sebelum tiap run: tenang {args.quiet:g} dtk, jeda >= {args.gap:g} dtk, lalu garda-reset-ips")
+        print(f"                   (serangan dibatalkan bila blokir berikutnya bukan {args.expect_block:g} dtk)")
     print(f" Perkiraan waktu : ~{args.runs * per_run / 60:.0f} menit")
     print(f" Kondisi sekarang: {text}")
     print(f" Hasil           : {out_dir}/summary.csv")

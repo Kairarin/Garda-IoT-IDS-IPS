@@ -64,6 +64,7 @@ done
 ok "Python server: $PY"
 
 for f in edge-server/server.py edge-server/garda_observability.py edge-server/dos_attack.py \
+         edge-server/garda_attack_common.py edge-server/syn_flood.py edge-server/slowloris.py \
          edge-server/garda_xai.py edge-server/garda_offenders.py deploy/scripts/garda-reset-ips \
          deploy/scripts/garda-repeat-runs alerting/telegram_webhook.py alerting/ids_alert.py; do
   "$PY" -m py_compile "$REPO/$f" || die "Syntax error di $f"
@@ -94,6 +95,7 @@ backup() {  # backup <path>  (file atau folder; dicatat walau tidak ada)
   fi
 }
 for p in "$LIVE_DIR/server.py" "$LIVE_DIR/garda_observability.py" "$LIVE_DIR/dos_attack.py" \
+         "$LIVE_DIR/garda_attack_common.py" "$LIVE_DIR/syn_flood.py" "$LIVE_DIR/slowloris.py" \
          "$LIVE_DIR/garda_xai.py" "$LIVE_DIR/garda_offenders.py" /usr/local/bin/garda-reset-ips \
          /usr/local/bin/garda-repeat-runs \
          "$LIVE_DIR/dashboard.html" /opt/garda-iot /usr/local/bin/telegram_webhook.py \
@@ -203,6 +205,9 @@ install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_xai.py
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_offenders.py" "$LIVE_DIR/garda_offenders.py"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/dashboard.html" "$LIVE_DIR/dashboard.html"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 755 "$REPO/edge-server/dos_attack.py" "$LIVE_DIR/dos_attack.py"
+install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_attack_common.py" "$LIVE_DIR/garda_attack_common.py"
+install -o "$GARDA_USER" -g "$GARDA_USER" -m 755 "$REPO/edge-server/syn_flood.py" "$LIVE_DIR/syn_flood.py"
+install -o "$GARDA_USER" -g "$GARDA_USER" -m 755 "$REPO/edge-server/slowloris.py" "$LIVE_DIR/slowloris.py"
 install -d -m 755 /opt/garda-iot /opt/garda-iot/deploy/scripts /opt/garda-iot/deploy/nftables
 install -m 644 "$REPO/edge-server/garda_observability.py" /opt/garda-iot/garda_observability.py
 install -m 644 "$REPO/edge-server/garda_xai.py" "$REPO/edge-server/garda_offenders.py" /opt/garda-iot/

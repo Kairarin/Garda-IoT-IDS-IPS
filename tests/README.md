@@ -16,7 +16,11 @@ $PY tests/test_server_e2e.py edge-server ~/ids_server     # server.py utuh di sa
 $PY tests/test_watchdog_extend.py edge-server/server.py   # aturan perpanjangan blokir 2 sampel berturut-turut
 python3 tests/test_phase_split.py analysis                  # pemisah fase dataset (data buatan)
 python3 tests/test_repeat_runs.py deploy/scripts/garda-repeat-runs   # pengulangan run dengan Pi tiruan
+python3 tests/test_repeat_runs_attack.py deploy/scripts/garda-repeat-runs  # --attack + mode dataset --no-block
 python3 tests/test_batch_audit.py analysis                  # audit batch (data buatan)
+$PY tests/test_attack_common.py edge-server                 # penjaga sasaran lab + klien IDS (sesi tiruan)
+$PY tests/test_syn_flood.py edge-server                     # paket/checksum SYN, pacer, worker (pengirim tiruan)
+$PY tests/test_slowloris.py edge-server                     # permintaan sepotong + koneksi (socket tiruan)
 $PY tests/test_reports.py edge-server                      # layanan Laporan & Log (data buatan, butuh flask)
 ```
 

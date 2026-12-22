@@ -47,6 +47,7 @@ Konfigurasi: `GARDA_XAI_ENABLED=1`, `GARDA_XAI_BASELINE_SAMPLES=600`.
 - Logika memori `cooldown_guard` lama tetap ada: pelaku yang kembali saat masih diingat diblokir pada sampel DoS pertama.
 - `IGNORE` dari Telegram dan reset operator menghapus riwayat IP tersebut.
 - Ablasi perilaku lama: `GARDA_BLOCK_LADDER=60`.
+- **Aturan perpanjangan (22-12-2026):** watchdog hanya memperpanjang blokir bila paket yang dibuang >= `GARDA_FLOW_MIN_PPS` (5 pps) bertahan `GARDA_BLOCK_EXTEND_SAMPLES` sampel berturut-turut (bawaan 2, sampel tiap ±2 detik). Pada run 22-12-2026 terlihat lonjakan 5,9 pps tepat di umur blokir ±79 detik (kedua run) dan ±159 detik (run 2) setelah serangan berhenti: retransmisi TCP dari koneksi yang masih terbuka saat blokir dipasang (backoff eksponensial). Lonjakan itu hanya satu sampel; dengan aturan lama ia memperpanjang blokir run 2 sekitar 80 detik. Serangan nyata membuang paket terus-menerus (±15 pps di setiap sampel) sehingga tetap diperpanjang. Event `BLOCK_EXTENDED` memuat `consecutive_samples`; `/status` memuat `ips_extend_rule` (termasuk jumlah lonjakan yang diabaikan). Ablasi: `GARDA_BLOCK_EXTEND_SAMPLES=1`.
 
 **Event**: `AUTO_BLOCK` mendapat `block_duration_seconds`, `offender_strike`, `escalated` (`true` bila pelanggaran > 1), `next_block_seconds`, `block_ladder`, `offender_window_hours`. `BLOCK_EXPIRED` memuat `configured_block_seconds`. Event baru `OFFENDER_RESET`.
 
@@ -98,12 +99,37 @@ Decoder: sibling baru `xai_top=(\S+)`. Diverifikasi dengan `wazuh-logtest` memak
 | `tests/test_ips_ladder.py` | IPS asli dengan nft tiruan: 60 s → 600 s → 3600 s, perpanjangan tidak dihitung, IGNORE, nft gagal, ablasi "60" | lulus |
 | `tests/test_gate.py`, `tests/test_obs.py` | gerbang bukti trafik + observability (XAI/MITRE/tangga/reset/audit, tanpa null) | lulus |
 | `tests/test_telegram_format.py` | format pesan baru + kompatibilitas event lama | lulus |
+| `tests/test_watchdog_extend.py` | watchdog asli dengan counter nft tiruan: serangan terus-menerus tetap diperpanjang, lonjakan 1 sampel diabaikan, pola run 22-12 tidak lagi memperpanjang, ablasi `=1` | lulus |
+| `tests/test_phase_split.py` | pemisah fase dengan data buatan (2 run, jalur ambang + memori pelaku, retransmisi, data lama tanpa `block_active`, folder keluaran aman) | lulus |
 | `tests/test_server_e2e.py` | server.py utuh di sandbox Pi (model asli, nft tiruan, semua jalur tulis ke folder sementara): XAI, MITRE, tangga, `/setlabel`, `/status`, keamanan `/ips/reset` (401/403/409), kolom CSV tidak berubah | lulus |
 
 Data riset (`events.jsonl`, telemetri, CSV, `ids_alerts.log`) tidak disentuh oleh uji.
 
-## 7. Rollback
+## 7. Analisis data: pemisah fase serangan
+
+`dos_attack.py` memberi label `dos` selama seluruh run (80 detik), padahal setelah Auto Block trafik serangan dibuang di Pi dan ESP32 kembali normal. Pada run 22-12-2026, 77 % dan 91 % baris berlabel `dos` direkam saat blokir aktif (median packet rate 1,8 pps = normal). Kalau label mentah dipakai, recall per sampel tampak 37,5 %, padahal pada sampel sebelum blokir 92,5 % (37/40; yang lolos hanya sampel < 0,5 detik pertama).
+
+`analysis/garda_phase_split.py` (hanya membaca, library standar) menambahkan kolom fase tanpa mengubah label mentah:
+
+| Fase | Arti | `use_for` |
+|---|---|---|
+| `normal` | label normal, tanpa blokir | `ml_normal` |
+| `attack_pre_mitigation` | label dos, blokir belum aktif | `ml_attack` |
+| `attack_mitigated` | label dos, blokir aktif | `ips_only` |
+| `post_attack_blocked` | serangan berhenti, blokir masih aktif | `ips_only` |
+
+Status blokir diambil dari field telemetri `block_active`; untuk data lama tanpa field itu dipakai interval event `AUTO_BLOCK` → `BLOCK_EXPIRED`/`UNBLOCK_APPLIED`. Keluaran di folder baru: `phase_rows.csv`, `dataset_with_phase.csv` (CSV asli + fase, dicocokkan lewat `timestamp_unix`), `runs_summary.json` dan `runs_summary.md` (waktu deteksi/blokir per run, jalur blokir ambang vs memori pelaku, recall sebelum blokir vs label mentah, FPR normal, lonjakan setelah serangan).
+
+```bash
+python3 analysis/garda_phase_split.py --date 2026-12-22 \
+    --csv ~/ids_server/dataset_realtime_log.csv --runs-dir ~/ids_server/runs --out ~/garda-analysis/2026-12-22
+```
+
+Untuk data latih kelas serangan yang penuh 80 detik, rekam run dengan IPS dimatikan (`GARDA_IPS_ENABLED=0`) atau gunakan IGNORE.
+
+## 8. Rollback
 
 - Pi: `sudo bash /var/backups/garda-fitur123-pi-<waktu>/rollback.sh`
 - Wazuh rules/decoder: `sudo bash /var/backups/garda-fitur123-wazuh-<waktu>/rollback.sh`
 - Dashboard: `sudo /var/backups/garda-dashboard-<waktu>/rollback.sh`
+- Aturan perpanjangan 2 sampel: `sudo bash /var/backups/garda-extend-rule-pi-<waktu>/rollback.sh` (atau set `GARDA_BLOCK_EXTEND_SAMPLES=1` lalu restart garda-ids)

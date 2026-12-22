@@ -396,6 +396,8 @@ Urutan yang diharapkan:
 
 > Riwayat pelaku berulang diingat 24 jam, jadi run berikutnya akan diblokir lebih lama (10 menit, lalu 1 jam). Agar setiap run eksperimen mulai dari kondisi yang sama, jalankan `garda-reset-ips` di Pi setelah run selesai (IDS harus `NORMAL`; cek dengan `garda-reset-ips --status`). Untuk ablasi perilaku lama (blokir tetap 60 detik) set `GARDA_BLOCK_LADDER=60` di `/etc/garda-iot/garda.env`. Detail fitur: [docs/FITUR123_XAI_BLOKIR_MITRE.md](docs/FITUR123_XAI_BLOKIR_MITRE.md).
 
+> Label `dos` tetap tercatat selama seluruh run walau serangan sudah diblokir. Sebelum menghitung metrik ML, pisahkan fase dengan `python3 analysis/garda_phase_split.py --date <tanggal> --csv ~/ids_server/dataset_realtime_log.csv` dan pakai hanya baris `use_for` = `ml_attack` / `ml_normal` (lihat bagian 7 dokumen fitur).
+
 ## 10. Troubleshooting Singkat
 
 | Masalah | Periksa | Solusi |

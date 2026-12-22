@@ -744,6 +744,15 @@ IPS_WATCHDOG_SECONDS = cfg("GARDA_WATCHDOG_SECONDS", 2.0)
 IPS_MAX_BLOCK_SECONDS = cfg("GARDA_MAX_BLOCK_SECONDS", 3600)
 FLOW_MIN_PPS = cfg("GARDA_FLOW_MIN_PPS", 5.0)
 FLOW_FRESH_SECONDS = cfg("GARDA_FLOW_FRESH_SECONDS", 10.0)
+# Watchdog baru memperpanjang blokir bila paket yang dibuang >= FLOW_MIN_PPS pada
+# N sampel watchdog BERTURUT-TURUT (bawaan 2, sekitar 4 detik). Serangan nyata
+# membuang paket terus-menerus, sedangkan lonjakan sesaat setelah serangan
+# berhenti (retransmisi TCP dari koneksi yang masih terbuka saat blokir
+# dipasang; pada run 22-12-2026 muncul di umur blokir +-79 dan +-159 detik)
+# hanya terlihat di satu sampel, jadi tidak lagi memperpanjang blokir.
+# GARDA_BLOCK_EXTEND_SAMPLES=1 mengembalikan perilaku lama (eksperimen ablation).
+IPS_EXTEND_SAMPLES = max(1, int(cfg("GARDA_BLOCK_EXTEND_SAMPLES", 2)))
+_extend_stats = {"ignored_bursts": 0}
 
 _flow_lock = threading.Lock()
 _flow = {
@@ -803,6 +812,7 @@ def ips_watchdog_loop():
     prev_t = None
     block_started = None
     last_extend_event = 0.0
+    drop_streak = 0          # sampel berturut-turut dengan paket dibuang >= FLOW_MIN_PPS
     while True:
         time.sleep(max(0.5, IPS_WATCHDOG_SECONDS))
         counters = _nft_rule_counters()
@@ -811,6 +821,7 @@ def ips_watchdog_loop():
             with _flow_lock:
                 _flow["available"] = False
             prev = None
+            drop_streak = 0
             continue
 
         observe = counters.get("garda_observe", 0)
@@ -826,6 +837,8 @@ def ips_watchdog_loop():
 
         obs_pps = d_obs / dt
         drop_pps = d_drop / dt
+        prev_streak = drop_streak
+        drop_streak = drop_streak + 1 if drop_pps >= FLOW_MIN_PPS else 0
         with _flow_lock:
             _flow["available"] = True
             _flow["observe_pps"] = round(obs_pps, 2)
@@ -842,6 +855,7 @@ def ips_watchdog_loop():
 
         if action not in ("BLOCKED", "BLOCK_REFRESHED"):
             block_started = None
+            drop_streak = 0
             continue
         if block_started is None:
             block_started = now
@@ -854,7 +868,13 @@ def ips_watchdog_loop():
             block_started = None
             continue
 
-        if ignore_active or drop_pps < FLOW_MIN_PPS:
+        if drop_streak == 0 and 0 < prev_streak < IPS_EXTEND_SAMPLES:
+            # Lonjakan sesaat (kurang dari N sampel) saat blokir aktif: diabaikan.
+            _extend_stats["ignored_bursts"] += 1
+            logging.info(
+                "[IPS] Lonjakan paket dibuang %s sampel (< %s) diabaikan; blokir tidak diperpanjang.",
+                prev_streak, IPS_EXTEND_SAMPLES)
+        if ignore_active or drop_streak < IPS_EXTEND_SAMPLES:
             continue
         if now - block_started >= IPS_MAX_BLOCK_SECONDS:
             continue
@@ -870,6 +890,7 @@ def ips_watchdog_loop():
                         src_ip=IPS_ATTACKER_IP, target_ip=IPS_PROTECTED_IP,
                         reason="attacker_still_sending_while_blocked",
                         dropped_pps=round(drop_pps, 2),
+                        consecutive_samples=int(drop_streak),
                         block_age_seconds=round(now - block_started, 1),
                         new_timeout_seconds=info["block_seconds"],
                         offender_strike=info["offender_strike"],
@@ -1978,6 +1999,8 @@ def status():
         "ips_ignore_case_id": ips_ignore_case,
         "ips_last_action": last_action,
         "ips_block": ips_block_info(),
+        "ips_extend_rule": {"min_drop_pps": FLOW_MIN_PPS, "consecutive_samples": IPS_EXTEND_SAMPLES,
+                            "ignored_bursts": _extend_stats["ignored_bursts"]},
         "xai_ready": XAI_EXPLAINER is not None,
         "csv_file"         : CSV_FILE,
     }), 200

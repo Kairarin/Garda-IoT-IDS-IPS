@@ -19,6 +19,12 @@ Perubahan dari v1:
   dan ids_alert.py).
 - IGNORE memakai token operator, bukan token skrip serangan.
 - Error polling dicatat dengan batas frekuensi.
+
+Tambahan v3 (fitur 1-3):
+- Alert DoS memuat alasan deteksi (XAI, nilai SHAP RF+XGB) dan teknik
+  MITRE ATT&CK (T0814 ICS, T1499.002 Enterprise) dari event DOS_CONFIRMED.
+- Pesan Auto Block menyebut durasi bertingkat (pelanggaran ke-n) dan D3FEND.
+- Event lama tanpa field baru tetap diformat seperti sebelumnya.
 """
 import json
 import os
@@ -342,6 +348,80 @@ def fmt(value, unit=""):
     return f"{value}{unit}"
 
 
+def dur(seconds):
+    """60 -> '60 detik', 600 -> '10 menit', 3600 -> '1 jam'."""
+    try:
+        s = int(round(float(seconds)))
+    except (TypeError, ValueError):
+        return "-"
+    if s < 120:
+        return f"{s} detik"
+    if s < 3600:
+        m, r = divmod(s, 60)
+        return f"{m} menit" + (f" {r} detik" if r else "")
+    h, r = divmod(s, 3600)
+    return f"{h} jam" + (f" {r // 60} menit" if r // 60 else "")
+
+
+XAI_LABELS = {"interval_ms": "interval", "rtt_ms": "RTT", "jitter_ms": "jitter", "packet_rate": "packet rate"}
+XAI_UNITS = {"interval_ms": "ms", "rtt_ms": "ms", "jitter_ms": "ms", "packet_rate": "pps"}
+
+
+def _num(feature, value):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "?"
+    return f"{v:.1f}" if feature == "packet_rate" else f"{v:.0f}"
+
+
+def xai_lines(xai, max_items=3):
+    """Baris alasan deteksi dari field 'xai' event DOS_CONFIRMED (SHAP).
+    Event lama / tanpa penjelasan -> list kosong."""
+    if not isinstance(xai, dict) or not isinstance(xai.get("features"), dict):
+        return []
+    feats = xai["features"]
+    order = [f for f in str(xai.get("rank", "")).split(",") if f in feats] or list(feats)
+    lines = []
+    for f in order:
+        info = feats.get(f) or {}
+        try:
+            share = float(info.get("share") or 0)
+        except (TypeError, ValueError):
+            continue
+        if info.get("direction") != "dos" or share < 0.05:
+            continue
+        text = f"{XAI_LABELS.get(f, f)} {_num(f, info.get('value'))} {XAI_UNITS.get(f, '')}"
+        extra = []
+        if info.get("baseline") is not None:
+            extra.append(f"normal ±{_num(f, info.get('baseline'))}")
+        if info.get("ratio") is not None:
+            try:
+                r = float(info["ratio"])
+                extra.append(f"{r:.0f}×" if r >= 10 else f"{r:.1f}×")
+            except (TypeError, ValueError):
+                pass
+        if extra:
+            text += " (" + " · ".join(extra) + ")"
+        lines.append(f"{len(lines) + 1}. {text} — {share * 100:.0f}%")
+        if len(lines) >= max_items:
+            break
+    return lines
+
+
+def mitre_line(mitre):
+    if not isinstance(mitre, dict):
+        return None
+    parts = []
+    ics = mitre.get("ics") or {}
+    ent = mitre.get("enterprise") or {}
+    if ics.get("id"):
+        parts.append(f"{ics['id']} {ics.get('technique', '')} (ICS · {ics.get('tactic', '')})".strip())
+    if ent.get("id"):
+        parts.append(f"{ent['id']} ({ent.get('tactic', 'Enterprise')})")
+    return ("🎯 MITRE ATT&CK: " + " · ".join(parts)) if parts else None
+
+
 def alert_text(case, tele):
     ip = case.get("src_ip") or "unknown"
     lines = [
@@ -361,6 +441,20 @@ def alert_text(case, tele):
         f"IPS       : {fmt(tele.get('ips_counter'))}/{fmt(tele.get('ips_threshold'))}",
         "",
     ]
+    xai = case.get("xai")
+    reasons = xai_lines(xai)
+    if reasons:
+        lines.append(f"🧠 Alasan deteksi (XAI · SHAP, {xai.get('window_samples', '?')} sampel):")
+        lines += reasons
+        try:
+            lines.append(f"Keyakinan P(DoS): RF {float(xai['p_dos_rf']):.2f} · "
+                         f"XGB {float(xai['p_dos_xgb']):.2f}")
+        except (KeyError, TypeError, ValueError):
+            pass
+        lines.append("")
+    mline = mitre_line(case.get("mitre"))
+    if mline:
+        lines += [mline, ""]
     if ip == ATTACKER_IP:
         lines += [
             f"⏳ Decision window: {DECISION_TIMEOUT} detik",
@@ -392,6 +486,9 @@ def handle_dos_confirmed(ev):
         "rf_prediction": ev.get("rf_prediction"),
         "xgb_prediction": ev.get("xgb_prediction"),
         "device_id": ev.get("device_id", "unknown"),
+        "xai": ev.get("xai") if isinstance(ev.get("xai"), dict) else None,
+        "xai_reason": ev.get("xai_reason"),
+        "mitre": ev.get("mitre") if isinstance(ev.get("mitre"), dict) else None,
         "status": "PENDING" if src_ip == ATTACKER_IP else "NOTIFY_ONLY",
         "message_id": case.get("message_id"),
         "queued": True,
@@ -408,16 +505,42 @@ def handle_dos_confirmed(ev):
     log(f"ALERT_QUEUED case={case_id} ip={src_ip}")
 
 
+def auto_block_text(e):
+    text = (f"🔒 AUTO BLOCK aktif\nIP {e.get('src_ip')} → {e.get('target_ip')} "
+            f"diblokir {dur(e.get('block_duration_seconds'))} (diperpanjang selama "
+            f"serangan berlanjut).")
+    strike = e.get("offender_strike")
+    if strike:
+        window = e.get("offender_window_hours")
+        window_txt = f"{float(window):g} jam" if window not in (None, "") else "jendela catatan"
+        if int(strike) > 1:
+            text += (f"\n⚠️ Pelaku berulang: pelanggaran ke-{strike} dalam {window_txt}, "
+                     f"durasi blokir dinaikkan.")
+        else:
+            text += f"\nPelanggaran ke-1 dalam {window_txt}."
+        if e.get("next_block_seconds"):
+            text += f" Bila menyerang lagi: {dur(e.get('next_block_seconds'))}."
+    d3 = e.get("d3fend")
+    if isinstance(d3, dict) and d3.get("id"):
+        text += f"\n🛡️ D3FEND: {d3['id']} {d3.get('technique', '')}"
+    text += f"\nIPS counter: {e.get('ips_counter')}"
+    return text
+
+
 FOLLOWUP_TEXT = {
-    "AUTO_BLOCK": lambda e: (f"🔒 AUTO BLOCK aktif\nIP {e.get('src_ip')} → {e.get('target_ip')} "
-                             f"diblokir {e.get('block_duration_seconds')} detik (diperpanjang selama "
-                             f"serangan berlanjut).\nIPS counter: {e.get('ips_counter')}"),
+    "AUTO_BLOCK": auto_block_text,
     "AUTO_BLOCK_FAILED": lambda e: f"❌ AUTO BLOCK GAGAL ({e.get('detail')}). Periksa nftables di Pi.",
     "BLOCK_EXTENDED": lambda e: (f"⏱️ Blokir diperpanjang: penyerang masih mengirim "
                                  f"{e.get('dropped_pps')} paket/detik (umur blokir "
-                                 f"{e.get('block_age_seconds')} detik)."),
+                                 f"{e.get('block_age_seconds')} detik"
+                                 + (f", timeout baru {dur(e.get('new_timeout_seconds'))}"
+                                    if e.get('new_timeout_seconds') else "")
+                                 + ")."),
     "BLOCK_EXPIRED": lambda e: (f"🔓 Blokir berakhir setelah "
-                                f"{e.get('observed_block_duration_seconds')} detik."),
+                                f"{dur(e.get('observed_block_duration_seconds'))}"
+                                + (f" (durasi blokir {dur(e.get('configured_block_seconds'))})"
+                                   if e.get('configured_block_seconds') else "")
+                                + "."),
     "RECOVERY_COMPLETE": lambda e: ("✅ ESP32 pulih, status IDS kembali NORMAL.\n"
                                     "Blokir (jika ada) tetap berjalan selama penyerang masih mengirim."),
 }

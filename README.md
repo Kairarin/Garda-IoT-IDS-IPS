@@ -56,7 +56,9 @@ GARDA-IoT menjawab dua masalah tersebut dengan:
 | Dual-model ML | Random Forest + XGBoost (`edge-server/models/`) |
 | Decision fusion | Sepakat NORMAL → `NORMAL`; sepakat DoS → `DOS INDICATED`; berbeda → `SUSPICIOUS` |
 | State machine 5 status | `NORMAL` → `UNDER MONITORING` → `CONFIRMED DOS ATTACK` → `DOS ATTACK IN PROGRESS` → `RECOVERY MONITORING` |
-| IPS auto-block | Setelah 20 sampel `DOS ATTACK IN PROGRESS`, IP sumber masuk set `blocked_attackers` (60 detik), lalu cooldown 300 detik setelah blokir berakhir (set `cooldown_guard`, timeout 6 menit) |
+| IPS auto-block bertingkat | Setelah 20 sampel `DOS ATTACK IN PROGRESS`, IP sumber masuk set `blocked_attackers`. Durasi naik untuk pelaku berulang dalam 24 jam: **60 detik → 10 menit → 1 jam** (`GARDA_BLOCK_LADDER`), riwayat disimpan di `/var/lib/garda-iot/offenders.json`; memori `cooldown_guard` = durasi blokir + 300 detik |
+| Alasan deteksi (XAI) | Setiap DoS terkonfirmasi (dan yang ditahan gerbang trafik) diberi penjelasan TreeSHAP eksak RF + XGBoost: porsi kontribusi tiap fitur, nilai vs normal, P(DoS). Tampil di Telegram, Wazuh, dan dashboard |
+| MITRE ATT&CK & D3FEND | `DOS_CONFIRMED` ditandai ICS **T0814** Denial of Service + Enterprise **T1499.002**; Auto Block ditandai D3FEND **D3-ITF**. Rule Wazuh 100102/100127 memuat tag MITRE (modul MITRE ATT&CK Wazuh) |
 | Integrasi Wazuh | Log `/var/log/ids_alerts.log` → decoder & rule **100100** (level 12) → Active Response `ids-alert` |
 | Notifikasi Telegram | Pesan per kasus (device, IP sumber, RTT, CPU, rule) + tombol **IGNORE — SKIP AUTO-BLOCK** |
 | Dashboard terminal & CSV | Tampilan 3 panel di terminal dan log 22 kolom per sampel |
@@ -392,7 +394,7 @@ Urutan yang diharapkan:
 5. Setelah serangan berhenti dan 5 sampel normal berturut-turut: `RECOVERY MONITORING` → `NORMAL`.
 6. (Opsional) Tekan **IGNORE** di Telegram untuk melewati auto-block pada kasus tersebut; bila IP sudah terlanjur diblokir, IP dilepas kembali.
 
-> Beri jeda lebih dari 6 menit antarpengujian agar `cooldown_guard` kedaluwarsa.
+> Riwayat pelaku berulang diingat 24 jam, jadi run berikutnya akan diblokir lebih lama (10 menit, lalu 1 jam). Agar setiap run eksperimen mulai dari kondisi yang sama, jalankan `garda-reset-ips` di Pi setelah run selesai (IDS harus `NORMAL`; cek dengan `garda-reset-ips --status`). Untuk ablasi perilaku lama (blokir tetap 60 detik) set `GARDA_BLOCK_LADDER=60` di `/etc/garda-iot/garda.env`. Detail fitur: [docs/FITUR123_XAI_BLOKIR_MITRE.md](docs/FITUR123_XAI_BLOKIR_MITRE.md).
 
 ## 10. Troubleshooting Singkat
 

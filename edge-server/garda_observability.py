@@ -12,7 +12,7 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 LOG_DIR = Path('/var/log/garda-iot')
 STATE_DIR = Path('/var/lib/garda-iot')
@@ -75,8 +75,37 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
         os.close(fd)
 
 
+# Pemetaan MITRE ATT&CK untuk serangan yang diuji GARDA (HTTP flood
+# multi-thread ke web server ESP32). ICS: perangkat kendali tidak dapat
+# merespons (T0814). Enterprise: Endpoint DoS lewat Service Exhaustion
+# Flood (T1499.002). Sumber: attack.mitre.org/techniques/T0814 dan
+# attack.mitre.org/techniques/T1499/002. Disalin per event (dict baru).
+def _mitre_dos() -> dict[str, Any]:
+    return {
+        'ics': {
+            'id': 'T0814', 'technique': 'Denial of Service',
+            'tactic': 'Inhibit Response Function', 'tactic_id': 'TA0107',
+        },
+        'enterprise': {
+            'id': 'T1499.002', 'parent_id': 'T1499',
+            'technique': 'Endpoint Denial of Service: Service Exhaustion Flood',
+            'tactic': 'Impact', 'tactic_id': 'TA0040',
+        },
+    }
+
+
+# Respons IPS dipetakan ke MITRE D3FEND (d3fend.mitre.org):
+# D3-ITF Inbound Traffic Filtering, taktik Isolate.
+def _d3fend_block() -> dict[str, Any]:
+    return {'id': 'D3-ITF', 'technique': 'Inbound Traffic Filtering', 'tactic': 'Isolate'}
+
+
 def emit_event(event_name: str, case_id: str | None = None, **fields: Any) -> dict[str, Any]:
     timestamp, ts_unix = _now()
+    if event_name == 'DOS_CONFIRMED':
+        fields.setdefault('mitre', _mitre_dos())
+    elif event_name in {'AUTO_BLOCK', 'BLOCK_EXTENDED'}:
+        fields.setdefault('d3fend', _d3fend_block())
     if event_name in {
         'DOS_CONFIRMED', 'AUTO_BLOCK', 'AUTO_BLOCK_FAILED', 'BLOCK_EXPIRED',
         'UNBLOCK_APPLIED', 'BLOCK_EXTENDED', 'BLOCK_NO_LONGER_ACTIVE',
@@ -86,7 +115,8 @@ def emit_event(event_name: str, case_id: str | None = None, **fields: Any) -> di
         category = 'notification_event'
     elif event_name == 'LABEL_CHANGED':
         category = 'experiment_event'
-    elif event_name.startswith('IGNORE') or event_name in {'EXPIRED_NO_ACTION', 'BLOCK_DISABLED'}:
+    elif (event_name.startswith('IGNORE')
+          or event_name in {'EXPIRED_NO_ACTION', 'BLOCK_DISABLED', 'OFFENDER_RESET'}):
         category = 'operator_action'
     elif event_name == 'STATE_TRANSITION':
         category = 'state_transition'
@@ -187,7 +217,11 @@ class GardaObservability:
         rtt_ms: int, interval_ms: int, jitter_ms: int, packet_rate: float,
         rf_prediction: str, xgb_prediction: str,
         attack_counter: int, recovery_counter: int,
+        explain: Callable[[], dict[str, Any]] | None = None,
     ) -> str | None:
+        """explain (opsional): fungsi yang mengembalikan field penjelasan XAI.
+        Hanya dipanggil bila event DOS_CONFIRMED benar-benar dibuat, dan
+        sesudah lock file dilepas (perhitungan tidak menahan proses lain)."""
         timestamp, ts_unix = _now()
         event_records: list[dict[str, Any]] = []
         case_for_sample: str | None = None
@@ -280,6 +314,15 @@ class GardaObservability:
         for item in event_records:
             name = item.pop('event_name')
             case = item.pop('case_id', None)
+            if name == 'DOS_CONFIRMED' and explain is not None:
+                try:
+                    extra = explain() or {}
+                except Exception as exc:  # penjelasan tidak boleh menggagalkan alert
+                    extra = {'xai_reason': 'unavailable', 'xai_status': f'error:{type(exc).__name__}'}
+                for key, value in extra.items():
+                    item.setdefault(key, value)
+            if name == 'DOS_CONFIRMED':
+                item.setdefault('xai_reason', 'unavailable')
             emit_event(name, case, **item)
         return case_for_sample
 
@@ -353,7 +396,11 @@ class GardaObservability:
         block_status: bool | None, cooldown_status: bool | None,
         block_seconds: int = 60, src_ip: str = '10.200.0.2',
         target_ip: str = '192.168.1.76',
+        offender: dict[str, Any] | None = None,
     ) -> None:
+        """offender (opsional): info tangga blokir dari server.py
+        (offender_strike, next_block_seconds, block_ladder,
+        offender_window_hours). block_seconds = durasi blokir yang berjalan."""
         timestamp, ts_unix = _now()
         to_emit: list[tuple[str, str | None, dict[str, Any]]] = []
         with open(LOCK_FILE, 'a+', encoding='utf-8') as lock:
@@ -392,16 +439,27 @@ class GardaObservability:
                 and state.get('last_auto_block_case_id') != current_case_id
                 and not block_owned_elsewhere
             ):
-                to_emit.append(('AUTO_BLOCK', current_case_id, {
+                fields = {
                     'src_ip': src_ip, 'target_ip': target_ip,
                     'firewall': 'nftables', 'result': 'SUCCESS',
                     'block_duration_seconds': block_seconds,
                     'ips_counter': ips_counter,
                     'timestamp': timestamp, 'timestamp_unix': round(ts_unix, 3),
-                }))
+                }
+                if offender:
+                    strike = int(offender.get('offender_strike') or 0)
+                    fields.update({
+                        'offender_strike': strike,
+                        'escalated': strike > 1,
+                        'next_block_seconds': offender.get('next_block_seconds'),
+                        'block_ladder': offender.get('block_ladder'),
+                        'offender_window_hours': offender.get('offender_window_hours'),
+                    })
+                to_emit.append(('AUTO_BLOCK', current_case_id, fields))
                 state['last_auto_block_case_id'] = current_case_id
                 state['last_block_case_id'] = current_case_id
                 state['last_block_src_ip'] = src_ip
+                state['last_block_duration_seconds'] = block_seconds
                 owning_block_case_id = current_case_id
                 event_case_id = current_case_id
 
@@ -431,10 +489,16 @@ class GardaObservability:
                 if owner:
                     last_seen = state.get('last_block_seen_unix') or ts_unix
                     duration = max(0.0, ts_unix - float(last_seen))
+                    # Durasi yang diharapkan = durasi blokir milik insiden ini
+                    # (tangga pelaku berulang), bukan nilai default.
+                    expected = state.get('last_block_duration_seconds') or block_seconds
                     if action.startswith('IGNORED'):
                         event_name = 'UNBLOCK_APPLIED'
                         reason = 'operator_ignore'
-                    elif duration >= max(1, block_seconds - 3):
+                    elif action.startswith('RESET'):
+                        event_name = 'UNBLOCK_APPLIED'
+                        reason = 'operator_reset'
+                    elif duration >= max(1, float(expected) - 3):
                         event_name = 'BLOCK_EXPIRED'
                         reason = 'nftables_timeout_elapsed'
                     else:
@@ -448,11 +512,13 @@ class GardaObservability:
                         'firewall': 'nftables', 'result': 'SUCCESS',
                         'reason': reason,
                         'observed_block_duration_seconds': round(duration, 2),
+                        'configured_block_seconds': expected,
                         'timestamp': timestamp, 'timestamp_unix': round(ts_unix, 3),
                     }))
                 state['last_block_case_id'] = None
                 state['last_block_seen_unix'] = None
                 state['last_block_src_ip'] = None
+                state['last_block_duration_seconds'] = None
 
             if block_status is True and old_block is not True:
                 state['last_block_seen_unix'] = ts_unix
@@ -611,7 +677,12 @@ def operator_audit_snapshot(case_id: str) -> dict[str, Any]:
     telemetry = read_telemetry(case_id=case_id, limit=1000)
     latest = telemetry[-1] if telemetry else {}
     block_event = auto_block or {}
+    confirmed = next(iter(by_name.get('DOS_CONFIRMED', [])), None) or {}
     return {
+        'xai_reason': confirmed.get('xai_reason'),
+        'mitre': confirmed.get('mitre'),
+        'offender_strike': block_event.get('offender_strike'),
+        'd3fend': block_event.get('d3fend'),
         'case_id': case_id,
         'action': 'AUTO_BLOCK_EXECUTED' if auto_block else 'AUTO_BLOCK_NOT_CONFIRMED',
         'alert_sent': alert.get('timestamp') if alert else None,

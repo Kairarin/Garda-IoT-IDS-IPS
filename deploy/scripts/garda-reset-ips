@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""
+garda-reset-ips · mulai bersih di antara run eksperimen GARDA-IoT
+==================================================================
+Melepas blokir dan memori "pelaku berulang" untuk IP penguji, lalu
+menghapus riwayat pelanggarannya, sehingga run berikutnya mulai dari anak
+tangga blokir pertama (60 detik). Tercatat sebagai event OFFENDER_RESET.
+
+Pemakaian (di Raspberry Pi, user zidan atau root):
+  garda-reset-ips                 # reset, hanya bila IDS NORMAL & penyerang diam
+  garda-reset-ips --status        # lihat status blokir & riwayat pelanggaran
+  garda-reset-ips --force         # tetap reset walau penyerang masih mengirim
+Server menolak reset saat siklus serangan masih aktif (pakai IGNORE di
+Telegram untuk itu).
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+
+def load_env(path):
+    values = {}
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    values[k.strip()] = v.split(" #", 1)[0].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return values
+
+
+ENV = load_env(os.environ.get("GARDA_ENV_FILE", "/etc/garda-iot/garda.env"))
+PORT = ENV.get("GARDA_PORT", "5000")
+URL = f"http://127.0.0.1:{PORT}"
+TOKEN_FILE = ENV.get("GARDA_OPERATOR_TOKEN_FILE", "/etc/garda-iot/operator.token")
+
+
+def call(method, path, payload=None, token=None):
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-GARDA-Operator-Token"] = token
+    req = urllib.request.Request(URL + path, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+        except ValueError:
+            return exc.code, {"error": f"HTTP {exc.code}"}
+
+
+def show_status():
+    code, st = call("GET", "/status")
+    if code != 200:
+        sys.exit(f"Server tidak menjawab /status (HTTP {code}).")
+    blk = st.get("ips_block") or {}
+    print(f"IDS state        : {st.get('ids_state')}")
+    print(f"Aksi IPS terakhir: {st.get('ips_last_action')}")
+    print(f"Tangga blokir    : {blk.get('block_ladder')} detik "
+          f"(jendela {blk.get('offender_window_hours')} jam)")
+    print(f"Pelanggaran      : ke-{blk.get('offender_strike')} "
+          f"(blokir sekarang/terakhir {blk.get('block_seconds')} detik)")
+    print(f"Blokir berikutnya: {blk.get('next_block_seconds')} detik")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Reset blokir & riwayat pelanggaran IP penguji GARDA.")
+    p.add_argument("--status", action="store_true", help="hanya tampilkan status")
+    p.add_argument("--force", action="store_true", help="reset walau penyerang masih mengirim")
+    p.add_argument("--reason", default="operator_reset", help="alasan (dicatat di event)")
+    args = p.parse_args()
+
+    if args.status:
+        show_status()
+        return
+    try:
+        with open(TOKEN_FILE, "r", encoding="utf-8") as f:
+            token = f.read().strip()
+    except OSError as exc:
+        sys.exit(f"Token operator tidak terbaca ({TOKEN_FILE}): {exc}. Jalankan sebagai user zidan atau dengan sudo.")
+    code, res = call("POST", "/ips/reset", {"force": args.force, "reason": args.reason}, token)
+    if code == 200 and res.get("ok"):
+        print("Reset berhasil:")
+        print(f"  blokir dilepas        : {'ya' if res.get('block_removed') else 'tidak (tidak aktif)'}")
+        print(f"  memori pelaku dilepas : {'ya' if res.get('cooldown_removed') else 'tidak (tidak aktif)'}")
+        print(f"  pelanggaran dihapus   : {res.get('removed_strikes')}")
+        print(f"  blokir berikutnya     : {res.get('next_block_seconds')} detik")
+        return
+    sys.exit(f"Reset ditolak (HTTP {code}): {res.get('error')}"
+             + (f" [ids_state={res.get('ids_state')}]" if res.get("ids_state") else ""))
+
+
+if __name__ == "__main__":
+    main()

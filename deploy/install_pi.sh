@@ -10,7 +10,9 @@
 #   1. Backup semua file yang akan diganti ke /var/backups/garda-fase1-<waktu>/
 #      dan membuat rollback.sh di folder itu.
 #   2. Memasang server.py, observability, dashboard, dos_attack.py,
-#      Telegram controller v2, Active Response cadangan, nftables baru.
+#      Telegram controller v2, Active Response cadangan, nftables baru,
+#      modul XAI (garda_xai.py), tangga blokir pelaku berulang
+#      (garda_offenders.py) dan perintah operator garda-reset-ips.
 #   3. Membuat konfigurasi /etc/garda-iot/garda.env (nilai sama dengan
 #      testbed sekarang) dan token operator terpisah.
 #   4. Menjalankan server sebagai service (garda-ids) + jaringan uji saat
@@ -62,6 +64,7 @@ done
 ok "Python server: $PY"
 
 for f in edge-server/server.py edge-server/garda_observability.py edge-server/dos_attack.py \
+         edge-server/garda_xai.py edge-server/garda_offenders.py deploy/scripts/garda-reset-ips \
          alerting/telegram_webhook.py alerting/ids_alert.py; do
   "$PY" -m py_compile "$REPO/$f" || die "Syntax error di $f"
 done
@@ -91,6 +94,7 @@ backup() {  # backup <path>  (file atau folder; dicatat walau tidak ada)
   fi
 }
 for p in "$LIVE_DIR/server.py" "$LIVE_DIR/garda_observability.py" "$LIVE_DIR/dos_attack.py" \
+         "$LIVE_DIR/garda_xai.py" "$LIVE_DIR/garda_offenders.py" /usr/local/bin/garda-reset-ips \
          "$LIVE_DIR/dashboard.html" /opt/garda-iot /usr/local/bin/telegram_webhook.py \
          /var/ossec/active-response/bin/ids_alert.py /etc/systemd/system/telegram-webhook.service \
          /etc/systemd/system/garda-ids.service /etc/systemd/system/garda-net.service \
@@ -192,10 +196,13 @@ fi
 say "Memasang file program"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/server.py" "$LIVE_DIR/server.py"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_observability.py" "$LIVE_DIR/garda_observability.py"
+install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_xai.py" "$LIVE_DIR/garda_xai.py"
+install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_offenders.py" "$LIVE_DIR/garda_offenders.py"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/dashboard.html" "$LIVE_DIR/dashboard.html"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 755 "$REPO/edge-server/dos_attack.py" "$LIVE_DIR/dos_attack.py"
 install -d -m 755 /opt/garda-iot /opt/garda-iot/deploy/scripts /opt/garda-iot/deploy/nftables
 install -m 644 "$REPO/edge-server/garda_observability.py" /opt/garda-iot/garda_observability.py
+install -m 644 "$REPO/edge-server/garda_xai.py" "$REPO/edge-server/garda_offenders.py" /opt/garda-iot/
 install -m 644 "$REPO/edge-server/dashboard.html" /opt/garda-iot/dashboard.html
 install -m 755 "$REPO/deploy/scripts/setup_namespace.sh" "$REPO/deploy/scripts/setup_nftables.sh" /opt/garda-iot/deploy/scripts/
 install -m 644 "$REPO/deploy/nftables/ids_ips_auto.nft.template" /opt/garda-iot/deploy/nftables/
@@ -204,6 +211,7 @@ if [ -d /var/ossec/active-response/bin ]; then
   install -o root -g wazuh -m 750 "$REPO/alerting/ids_alert.py" /var/ossec/active-response/bin/ids_alert.py
 fi
 install -m 755 "$REPO/deploy/scripts/garda-monitor" /usr/local/bin/garda-monitor
+install -m 755 "$REPO/deploy/scripts/garda-reset-ips" /usr/local/bin/garda-reset-ips
 
 # Folder log/state: milik user server, root (controller) tetap bisa menulis.
 install -d -o "$GARDA_USER" -g "$GARDA_USER" -m 2775 /var/log/garda-iot /var/log/garda-iot/cases /var/lib/garda-iot
@@ -301,6 +309,7 @@ cat <<DONE
  Dashboard web          : http://192.168.1.19:5000/garda/dashboard
  Uji serangan           : cd $LIVE_DIR && sudo ip netns exec ids-attacker $PY dos_attack.py
  Uji putus-sambung      : ... dos_attack.py --pulse 15:10 --duration 120
+ Reset riwayat pelaku   : garda-reset-ips   (antar-run eksperimen; cek: garda-reset-ips --status)
  Status service         : systemctl status garda-ids telegram-webhook garda-net
  ROLLBACK               : sudo bash $BACKUP/rollback.sh
 ==================================================================

@@ -122,6 +122,26 @@ def register_test_client(token, quiet=False):
         return False
 
 
+def warn_if_still_blocked(response):
+    """Server v3 mengirim status IPS saat label 'dos'. Blokir bertingkat bisa
+    masih aktif dari run sebelumnya (10 menit / 1 jam): trafik run ini akan
+    dibuang firewall sejak awal. Hanya peringatan; tidak mengubah apa pun."""
+    try:
+        ips = (response.json() or {}).get("ips") or {}
+    except ValueError:
+        return
+    strikes = ips.get("offender_strikes") or 0
+    if ips.get("attacker_blocked") is True:
+        log("[PERINGATAN] IP penguji MASIH DIBLOKIR dari run sebelumnya "
+            f"(pelanggaran {strikes} dalam jendela catatan). Trafik run ini akan "
+            "dibuang firewall. Untuk run bersih: hentikan (CTRL+C), jalankan "
+            "'garda-reset-ips' di Pi, lalu ulangi.")
+    elif strikes:
+        log(f"[INFO] Riwayat pelanggaran IP penguji: {strikes}. Blokir berikutnya "
+            f"{ips.get('next_block_seconds')} detik (tangga {ips.get('block_ladder')}). "
+            "Reset dengan 'garda-reset-ips' bila ingin run mulai dari anak tangga pertama.")
+
+
 def set_label(token, label, run_id, scenario):
     """Beri tahu server label ground truth (dos/normal) untuk dataset."""
     for attempt in range(3):
@@ -134,6 +154,8 @@ def set_label(token, label, run_id, scenario):
             )
             if response.status_code == 200:
                 log(f"[LABEL] {label.upper()} (run {run_id})")
+                if label == "dos":
+                    warn_if_still_blocked(response)
                 return True
             log(f"[LABEL] Ditolak ({response.status_code}): {response.text[:120]}")
             return False

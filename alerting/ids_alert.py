@@ -146,6 +146,13 @@ def process_alert(alert):
         src_ip = "unknown"
     device_id = data.get("device") or data.get("device_id") or "unknown"
     rtt_ms = data.get("rtt_ms", "unknown")
+    # Ringkasan XAI dari log teks, mis. "packet_rate:86,rtt_ms:9".
+    xai_top = str(data.get("xai_top") or "")
+    xai_parts = []
+    for item in xai_top.split(",")[:3]:
+        name, _, pct = item.partition(":")
+        if name and pct.isdigit() and name.replace("_", "").isalnum():
+            xai_parts.append(f"{name} {pct}%")
     can_ignore = src_ip == ATTACKER_IP
 
     case = {
@@ -171,7 +178,8 @@ def process_alert(alert):
         f"Device    : {device_id}\n"
         f"Source IP : {src_ip}\n"
         f"RTT       : {rtt_ms} ms\n"
-        f"Rule ID   : {rule.get('id')}  Level: {rule.get('level')}\n"
+        + (f"Alasan XAI: {', '.join(xai_parts)}\n" if xai_parts else "")
+        + f"Rule ID   : {rule.get('id')}  Level: {rule.get('level')}\n"
         f"Agent     : {agent.get('name')}\n\n"
         + ("Tekan IGNORE untuk menahan Auto Block pada siklus ini:" if can_ignore
            else "IP penyerang belum teridentifikasi; tidak ada Auto Block/IGNORE.")

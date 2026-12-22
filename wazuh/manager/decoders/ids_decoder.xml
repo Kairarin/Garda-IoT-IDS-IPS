@@ -42,3 +42,13 @@
     <regex>case_id=(\S+)</regex>
     <order>case_id</order>
 </decoder>
+
+<!-- Fitur 1 (XAI): fitur penyebab utama dari penjelasan SHAP pada baris
+     CONFIRMED_DOS_ATTACK, mis. "xai_top=packet_rate:86,rtt_ms:9".
+     Nama field sengaja BUKAN "xai" (event JSON memakai objek data.xai;
+     tipe berbeda pada nama sama akan bentrok di mapping indexer). -->
+<decoder name="ids_stateful_fields">
+    <parent>ids_stateful_parent</parent>
+    <regex>xai_top=(\S+)</regex>
+    <order>xai_top</order>
+</decoder>

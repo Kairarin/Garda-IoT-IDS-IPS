@@ -196,7 +196,13 @@ ok "wazuh-manager aktif"
 NDJSON="$REPO/wazuh/dashboard/garda_dashboard.ndjson"
 DASH_URL="${GARDA_DASH_URL:-https://127.0.0.1}"
 DASH_USER="${GARDA_DASH_USER:-admin}"
-if [ -z "${GARDA_DASH_PASS:-}" ] && [ -t 0 ]; then
+# Dashboard yang dipakai sekarang adalah v3 (wazuh/dashboard-v3/, dipasang
+# lewat deploy_remote.py). Impor v2 di bawah memakai id saved object yang sama
+# dan akan MENIMPA v3, jadi hanya dijalankan bila diminta eksplisit.
+if [ "${GARDA_IMPORT_V2_DASHBOARD:-0}" != 1 ]; then
+  ok "Dashboard dilewati (v3 dikelola terpisah: lihat wazuh/dashboard-v3/README.md)"
+  GARDA_DASH_PASS=""
+elif [ -z "${GARDA_DASH_PASS:-}" ] && [ -t 0 ]; then
   read -r -s -p "Password '$DASH_USER' Wazuh Dashboard untuk impor dashboard (Enter = lewati): " GARDA_DASH_PASS; echo
 fi
 if [ -n "${GARDA_DASH_PASS:-}" ]; then
@@ -209,7 +215,7 @@ if [ -n "${GARDA_DASH_PASS:-}" ]; then
     warn "Impor dashboard gagal (HTTP $code). Impor manual: Dashboards Management > Saved objects > Import > $NDJSON"
   fi
   rm -f /tmp/garda_import.json
-else
+elif [ "${GARDA_IMPORT_V2_DASHBOARD:-0}" = 1 ]; then
   warn "Dashboard tidak diimpor. Impor manual: Dashboards Management > Saved objects > Import > $NDJSON"
 fi
 

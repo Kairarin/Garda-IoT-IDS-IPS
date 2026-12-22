@@ -36,14 +36,24 @@ sys.path.insert(0, "/opt/garda-iot")
 sys.path.insert(0, _HERE)
 from garda_observability import emit_event,  GardaObservability, read_events, read_telemetry, cases_snapshot, firewall_snapshot, health_snapshot, operator_audit_snapshot, summary_snapshot, save_manager_health_report
 GARDA = GardaObservability()
+# Durasi blokir bertingkat untuk pelaku berulang (tanpa dependensi luar).
+from garda_offenders import OffenderLedger, parse_ladder, human_duration
+# Penjelasan alert (SHAP). Bila gagal dimuat, deteksi tetap berjalan tanpa XAI.
+try:
+    import garda_xai
+except Exception as _xai_import_error:  # pragma: no cover - dicatat saat start
+    garda_xai = None
+    print(f"\033[93m[WARN] garda_xai tidak bisa dimuat ({_xai_import_error}); alert tanpa penjelasan XAI.\033[0m")
 from collections import deque
 import joblib
 import warnings
 import subprocess
 from datetime import datetime
 
-def write_ids_alert(final_status, src_ip, rtt_ms, cpu_load, device_id, case_id=None):
-    """Tulis alert kompatibel Wazuh dengan identitas insiden persisten."""
+def write_ids_alert(final_status, src_ip, rtt_ms, cpu_load, device_id, case_id=None, xai_top=None):
+    """Tulis alert kompatibel Wazuh dengan identitas insiden persisten.
+    xai_top (opsional, hanya baris konfirmasi): fitur penyebab utama dari
+    penjelasan SHAP, mis. 'packet_rate:86,rtt_ms:9' (didekode Wazuh)."""
     timestamp = datetime.now().astimezone().strftime('%Y-%m-%dT%H:%M:%S')
     log_line = (
         f"{timestamp} {final_status} "
@@ -51,7 +61,9 @@ def write_ids_alert(final_status, src_ip, rtt_ms, cpu_load, device_id, case_id=N
         f"rtt_ms={rtt_ms} "
         f"cpu_load={cpu_load} "
         f"device={device_id} "
-        f"case_id={case_id or 'unknown'}\n"
+        f"case_id={case_id or 'unknown'}"
+        + (f" xai_top={xai_top}" if xai_top else "")
+        + "\n"
     )
     try:
         with open("/var/log/ids_alerts.log", "a", encoding="utf-8") as f:
@@ -91,6 +103,11 @@ def _load_env_file(path):
                 if not line or line.startswith("#") or "=" not in line:
                     continue
                 key, value = line.split("=", 1)
+                # Komentar di akhir baris ("60   # detik") seperti di
+                # garda.env.example tidak ikut menjadi nilai.
+                for sep in (" #", "\t#"):
+                    if sep in value:
+                        value = value.split(sep, 1)[0]
                 values[key.strip()] = value.strip().strip('"').strip("'")
     except OSError:
         pass
@@ -234,6 +251,20 @@ except Exception as e:
     ML_READY = False
     print(f"  {RE}❌ Gagal memuat model: {e}{R}")
     print(f"  {YE}   Pastikan model_rf.pkl, model_xgb.pkl, label_encoder.pkl ada.{R}")
+
+# ─── EXPLAINABLE ALERT (SHAP RF + XGB) ───────────────────
+# GARDA_XAI_ENABLED=0 mematikan penjelasan (deteksi tidak berubah).
+XAI_ENABLED = cfg("GARDA_XAI_ENABLED", True)
+XAI_BASELINE_SAMPLES = cfg("GARDA_XAI_BASELINE_SAMPLES", 600)
+XAI_EXPLAINER = None
+if ML_READY and XAI_ENABLED and garda_xai is not None:
+    try:
+        _xai_t0 = time.perf_counter()
+        XAI_EXPLAINER = garda_xai.EnsembleExplainer(model_rf, model_xgb, encoder, FEATURE_COLS)
+        print(f"  {GR}✅ XAI (SHAP)    : Siap! ({(time.perf_counter() - _xai_t0) * 1000:.0f} ms){R}")
+    except Exception as e:
+        XAI_EXPLAINER = None
+        print(f"  {YE}⚠️  XAI (SHAP) nonaktif: {e}{R}")
 print(f"{CY}{'='*60}{R}\n")
 
 # ─── IN-MEMORY COUNTERS ───────────────────────────────────
@@ -327,6 +358,68 @@ _ids_window      = deque(maxlen=max(1, IDS_WINDOW_N))
 
 ids_lock = threading.Lock()
 
+# ─── XAI: jendela sampel terakhir + baseline normal bergulir ─────
+# Jendela menyimpan (fitur, status sementara) sampel terakhir sebanyak
+# jendela konfirmasi. Penjelasan dihitung SEKALI per insiden (saat DoS
+# dikonfirmasi atau konfirmasi ditahan gerbang), bukan per sampel.
+_xai_lock = threading.Lock()
+_xai_window = deque(maxlen=max(1, ATTACK_CONFIRM_THRESHOLD, IDS_WINDOW_N))
+XAI_BASELINE = (
+    garda_xai.RollingBaseline(FEATURE_COLS, maxlen=max(30, XAI_BASELINE_SAMPLES))
+    if XAI_EXPLAINER is not None else None
+)
+
+
+def xai_observe_sample(features, temp_status):
+    if XAI_EXPLAINER is None:
+        return
+    with _xai_lock:
+        _xai_window.append((tuple(float(v) for v in features), temp_status))
+
+
+def xai_note_normal(features):
+    """Sampel yang dinilai NORMAL oleh kedua model DAN state machine."""
+    if XAI_BASELINE is not None:
+        XAI_BASELINE.add(features)
+
+
+def xai_explain_window():
+    """Field penjelasan untuk event (selalu dict, tidak pernah raise).
+    Dijelaskan: sampel DOS INDICATED dalam jendela (bila ada), selain itu
+    seluruh jendela."""
+    if XAI_EXPLAINER is None:
+        return {"xai_reason": "unavailable", "xai_status": "disabled"}
+    try:
+        with _xai_lock:
+            rows = list(_xai_window)
+        use = [f for f, st in rows if st == "DOS INDICATED"] or [f for f, _ in rows]
+        if not use:
+            return {"xai_reason": "unavailable", "xai_status": "no_samples"}
+        baseline, source = XAI_BASELINE.get() if XAI_BASELINE is not None else ({}, "none")
+        out = XAI_EXPLAINER.explain(
+            pd.DataFrame(use, columns=FEATURE_COLS), baseline, source, window=len(rows)
+        )
+        out["xai_status"] = "ok"
+        x = out.get("xai", {})
+        print(f"{MA}[XAI] {out.get('xai_reason')} | P(DoS) RF {x.get('p_dos_rf')} "
+              f"XGB {x.get('p_dos_xgb')} | {len(use)} sampel | {x.get('compute_ms')} ms{R}")
+        return out
+    except Exception as exc:
+        logging.exception("[XAI] Gagal menghitung penjelasan")
+        return {"xai_reason": "unavailable", "xai_status": f"error:{type(exc).__name__}"}
+
+
+class _XaiOnce:
+    """Hitung penjelasan paling banyak sekali per request (lazy)."""
+
+    def __init__(self):
+        self.value = None
+
+    def __call__(self):
+        if self.value is None:
+            self.value = xai_explain_window()
+        return self.value
+
 # ─── IPS FIREWALL CONFIGURATION ──────────────────────────
 IPS_ENABLED = cfg("GARDA_IPS_ENABLED", True)
 
@@ -347,10 +440,23 @@ IPS_REFRESH_SECONDS = cfg("GARDA_BLOCK_REFRESH_SECONDS", 10)
 IPS_REPEAT_THRESHOLD = cfg("GARDA_REPEAT_THRESHOLD", 1)
 ips_last_refresh = 0.0
 
+# Durasi blokir bertingkat (pelaku berulang). Setiap blokir BARU untuk IP
+# yang sama dalam GARDA_OFFENDER_WINDOW_SECONDS naik satu anak tangga.
+# GARDA_BLOCK_LADDER=60 (satu anak tangga) = perilaku lama (ablation).
+IPS_BLOCK_LADDER = parse_ladder(
+    cfg("GARDA_BLOCK_LADDER", ""),
+    fallback=(IPS_BLOCK_SECONDS, max(600, IPS_BLOCK_SECONDS), max(3600, IPS_BLOCK_SECONDS)),
+)
+IPS_OFFENDER_WINDOW_SECONDS = cfg("GARDA_OFFENDER_WINDOW_SECONDS", 86400)
+IPS_OFFENDER_FILE = cfg("GARDA_OFFENDER_FILE", "/var/lib/garda-iot/offenders.json")
+OFFENDERS = OffenderLedger(IPS_OFFENDER_FILE, IPS_BLOCK_LADDER, IPS_OFFENDER_WINDOW_SECONDS)
+
 ips_lock = threading.Lock()
 ips_block_active = False
 ips_cooldown_until = 0.0
 ips_last_action = "IDLE"
+# Blokir yang sedang/terakhir berjalan: nomor pelanggaran dan durasinya.
+ips_current_strike, ips_current_block_seconds = OFFENDERS.current_block(IPS_ATTACKER_IP)
 
 # Counter IPS terpisah dari counter IDS.
 IPS_ATTACK_THRESHOLD = cfg("GARDA_IPS_THRESHOLD", 20)
@@ -446,18 +552,19 @@ def _nft_batch(commands):
     return result
 
 
-def _block_commands(src_ip):
+def _block_commands(src_ip, block_seconds=None):
     """
     Pasang (atau perpanjang) blokir secara atomik.
     'add' dulu supaya elemen pasti ada, lalu 'delete' + 'add' untuk mengatur
     ulang timeout. Karena satu transaksi, tidak ada jeda tanpa blokir.
     """
     t = f"inet {IPS_NFT_TABLE}"
-    memory = IPS_BLOCK_SECONDS + IPS_COOLDOWN_SECONDS
+    seconds = int(block_seconds or IPS_BLOCK_SECONDS)
+    memory = seconds + IPS_COOLDOWN_SECONDS
     return [
-        f"add element {t} {IPS_NFT_SET} {{ {src_ip} timeout {IPS_BLOCK_SECONDS}s }}",
+        f"add element {t} {IPS_NFT_SET} {{ {src_ip} timeout {seconds}s }}",
         f"delete element {t} {IPS_NFT_SET} {{ {src_ip} }}",
-        f"add element {t} {IPS_NFT_SET} {{ {src_ip} timeout {IPS_BLOCK_SECONDS}s }}",
+        f"add element {t} {IPS_NFT_SET} {{ {src_ip} timeout {seconds}s }}",
         f"add element {t} {IPS_RECENT_SET} {{ {src_ip} timeout {memory}s }}",
         f"delete element {t} {IPS_RECENT_SET} {{ {src_ip} }}",
         f"add element {t} {IPS_RECENT_SET} {{ {src_ip} timeout {memory}s }}",
@@ -466,11 +573,15 @@ def _block_commands(src_ip):
 
 def ips_activate_block(src_ip, refresh=False):
     """
-    Blokir penyerang selama IPS_BLOCK_SECONDS. Dipanggil ulang setiap
-    IPS_REFRESH_SECONDS selama serangan masih berjalan, sehingga blokir
-    tidak lepas di tengah serangan (perbaikan celah F5).
+    Blokir penyerang. Durasi mengikuti tangga pelaku berulang
+    (IPS_BLOCK_LADDER): blokir baru ke-n dalam jendela catatan memakai anak
+    tangga ke-n. Dipanggil ulang (refresh) setiap IPS_REFRESH_SECONDS selama
+    serangan masih berjalan dengan durasi yang sama, sehingga blokir tidak
+    lepas di tengah serangan (perbaikan celah F5). Perpanjangan dan blokir
+    yang masih aktif tidak dihitung sebagai pelanggaran baru.
     """
     global ips_last_action, ips_last_refresh
+    global ips_current_strike, ips_current_block_seconds
 
     if not IPS_ENABLED or src_ip != IPS_ATTACKER_IP:
         return False
@@ -483,8 +594,22 @@ def ips_activate_block(src_ip, refresh=False):
                 ips_last_action = "IGNORED"
                 return False
 
+        new_strike = False
+        if refresh and ips_current_strike > 0:
+            strike, seconds = ips_current_strike, ips_current_block_seconds
+        elif refresh:
+            strike, seconds = OFFENDERS.current_block(src_ip)
+        elif ips_get_block_status() is True:
+            # Blokir sebelumnya masih aktif (mis. case baru saat blokir belum
+            # habis): kelanjutan insiden yang sama, bukan pelanggaran baru.
+            strike, seconds = OFFENDERS.current_block(src_ip)
+            refresh = True
+        else:
+            strike, seconds = OFFENDERS.next_block(src_ip)
+            new_strike = True
+
         try:
-            result = _nft_batch(_block_commands(src_ip))
+            result = _nft_batch(_block_commands(src_ip, seconds))
         except Exception:
             ips_last_action = "ERROR_EXCEPTION"
             logging.exception("[IPS] Exception saat mengaktifkan blokir")
@@ -495,17 +620,35 @@ def ips_activate_block(src_ip, refresh=False):
             logging.error("[IPS] Gagal mengaktifkan blokir: %s", result.stderr.strip())
             return False
 
+        if new_strike:
+            strike = OFFENDERS.record_block(src_ip, seconds)
+        ips_current_strike, ips_current_block_seconds = strike, int(seconds)
         ips_last_refresh = time.monotonic()
         if refresh:
             ips_last_action = "BLOCK_REFRESHED"
         else:
             ips_last_action = "BLOCKED"
             logging.warning(
-                "[IPS] IP %s diblokir menuju %s selama %s detik "
-                "(diperpanjang selama serangan berlanjut).",
-                src_ip, IPS_PROTECTED_IP, IPS_BLOCK_SECONDS,
+                "[IPS] IP %s diblokir menuju %s selama %s detik (pelanggaran ke-%s "
+                "dalam %s jam; diperpanjang selama serangan berlanjut).",
+                src_ip, IPS_PROTECTED_IP, seconds, strike,
+                round(IPS_OFFENDER_WINDOW_SECONDS / 3600, 1),
             )
         return True
+
+
+def ips_block_info():
+    """Info tangga blokir untuk event, status, dan dashboard."""
+    with ips_lock:
+        strike, seconds = ips_current_strike, ips_current_block_seconds
+    _, next_seconds = OFFENDERS.next_block(IPS_ATTACKER_IP)
+    return {
+        "offender_strike": int(strike),
+        "block_seconds": int(seconds),
+        "next_block_seconds": int(next_seconds),
+        "block_ladder": OFFENDERS.ladder_text(),
+        "offender_window_hours": round(IPS_OFFENDER_WINDOW_SECONDS / 3600, 2),
+    }
 
 
 def ips_process_state(final_st, src_ip):
@@ -721,13 +864,15 @@ def ips_watchdog_loop():
             if now - last_extend_event >= 30:
                 last_extend_event = now
                 try:
+                    info = ips_block_info()
                     emit_event(
                         "BLOCK_EXTENDED", GARDA.block_case_id(),
                         src_ip=IPS_ATTACKER_IP, target_ip=IPS_PROTECTED_IP,
                         reason="attacker_still_sending_while_blocked",
                         dropped_pps=round(drop_pps, 2),
                         block_age_seconds=round(now - block_started, 1),
-                        new_timeout_seconds=IPS_BLOCK_SECONDS,
+                        new_timeout_seconds=info["block_seconds"],
+                        offender_strike=info["offender_strike"],
                     )
                 except Exception:
                     logging.exception("[IPS] Gagal mencatat BLOCK_EXTENDED")
@@ -767,7 +912,7 @@ def get_temporary_status(rf_label, xgb_label):
 _kofn_prev_state = "NORMAL"
 
 
-def _kofn_step(temp_status):
+def _kofn_step(temp_status, flow_ok=True):
     """
     Mode K-dari-N untuk fase NORMAL dan UNDER_MONITORING.
     Serangan dikonfirmasi bila minimal K dari N sampel terakhir berstatus
@@ -796,6 +941,11 @@ def _kofn_step(temp_status):
 
         if IDS_STATE == "UNDER_MONITORING":
             IDS_ATTACK_COUNTER = hits
+            if hits >= ATTACK_CONFIRM_THRESHOLD and not IDS_CONFIRM_SHOWN and not flow_ok:
+                # Gerbang bukti jaringan: ML yakin DoS, tetapi tidak ada trafik
+                # masuk ke ESP32. Tahan di UNDER MONITORING (bukan DoS).
+                _gate_note_hold()
+                return "UNDER MONITORING"
             if hits >= ATTACK_CONFIRM_THRESHOLD:
                 if not IDS_CONFIRM_SHOWN:
                     IDS_STATE = "CONFIRM_DOS_ATTACK"
@@ -815,15 +965,77 @@ def _kofn_step(temp_status):
     return None
 
 
+# ─── GERBANG KONFIRMASI: bukti trafik jaringan ───────────
+# DoS baru dikonfirmasi bila ML (RF+XGB) DAN bukti jaringan sama-sama ada:
+# counter nftables "garda_observe" (lalu lintas yang masuk lewat gateway ke
+# ESP32, dari IP mana pun) >= GARDA_FLOW_MIN_PPS dalam GARDA_FLOW_FRESH_SECONDS
+# terakhir. Mencegah alarm palsu saat WiFi lambat (RTT/jitter naik tanpa ada
+# serangan, mis. case 21-12-2026 13:12:57). Bila counter nftables tidak
+# terbaca, gerbang dibuka (fail-open) agar deteksi tidak pernah mati.
+# GARDA_CONFIRM_REQUIRE_FLOW=0 mematikan gerbang (eksperimen ablation: ML saja).
+CONFIRM_REQUIRE_FLOW = cfg("GARDA_CONFIRM_REQUIRE_FLOW", True)
+_gate_hold_pending = False    # di-set state machine saat konfirmasi ditahan
+_gate_hold_reported = False   # satu event DOS_CONFIRM_HELD per episode
+
+
+def _confirm_gate_open():
+    if not CONFIRM_REQUIRE_FLOW:
+        return True
+    with _flow_lock:
+        if not _flow["available"]:
+            return True
+        last = _flow["last_active_at"]
+        return last > 0 and time.monotonic() - last <= FLOW_FRESH_SECONDS
+
+
+def _gate_note_hold():
+    global _gate_hold_pending
+    _gate_hold_pending = True
+
+
 def update_ids_state(temp_status):
+    global _gate_hold_pending, _gate_hold_reported
+    flow_ok = _confirm_gate_open()
+    _gate_hold_pending = False
+    result = None
     if IDS_CONFIRM_MODE == "kofn":
-        result = _kofn_step(temp_status)
-        if result is not None:
-            return result
-    return _update_ids_state_consecutive(temp_status)
+        result = _kofn_step(temp_status, flow_ok)
+    if result is None:
+        result = _update_ids_state_consecutive(temp_status, flow_ok)
+
+    with ids_lock:
+        state_now = IDS_STATE
+        counter = IDS_ATTACK_COUNTER
+    if _gate_hold_pending and not _gate_hold_reported:
+        _gate_hold_reported = True
+        with _flow_lock:
+            obs_pps = _flow["observe_pps"]
+        logging.warning(
+            "[IDS] Konfirmasi DoS DITAHAN: %d sampel DoS dari ML, tetapi "
+            "tidak ada trafik masuk ke ESP32 (%.1f pps < %.1f pps).",
+            counter, obs_pps, FLOW_MIN_PPS,
+        )
+        try:
+            # XAI: mengapa ML yakin DoS walau tidak ada trafik masuk
+            # (biasanya RTT/jitter dari WiFi lambat, bukan packet rate).
+            xai_fields = xai_explain_window()
+            emit_event(
+                "DOS_CONFIRM_HELD", GARDA.status().get("active_case_id"),
+                reason="no_ingress_traffic_to_protected_device",
+                attack_counter=counter,
+                attack_threshold=ATTACK_CONFIRM_THRESHOLD,
+                flow_pps=obs_pps, flow_min_pps=FLOW_MIN_PPS,
+                target_ip=IPS_PROTECTED_IP,
+                **xai_fields,
+            )
+        except Exception:
+            logging.exception("[IDS] Gagal mencatat DOS_CONFIRM_HELD")
+    if state_now == "NORMAL" or result == "CONFIRMED DOS ATTACK":
+        _gate_hold_reported = False
+    return result
 
 
-def _update_ids_state_consecutive(temp_status):
+def _update_ids_state_consecutive(temp_status, flow_ok=True):
     global IDS_STATE, IDS_ATTACK_COUNTER, IDS_RECOVERY_COUNTER, IDS_CONFIRM_SHOWN
 
     with ids_lock:
@@ -881,6 +1093,10 @@ def _update_ids_state_consecutive(temp_status):
             elif IDS_STATE == "UNDER_MONITORING":
                 IDS_ATTACK_COUNTER += 1
                 if IDS_ATTACK_COUNTER >= ATTACK_CONFIRM_THRESHOLD:
+                    if not IDS_CONFIRM_SHOWN and not flow_ok:
+                        # Gerbang bukti jaringan: tahan di UNDER MONITORING.
+                        _gate_note_hold()
+                        return "UNDER MONITORING"
                     if not IDS_CONFIRM_SHOWN:
                         IDS_STATE = "CONFIRM_DOS_ATTACK"
                         IDS_CONFIRM_SHOWN = True
@@ -1007,6 +1223,7 @@ def print_ids_box(waktu, interval_ms, rtt_ms, jitter_ms, packet_rate,
         _ips_action_now = ips_last_action
     with ips_counter_lock:
         _ips_ctr_now = IPS_ATTACK_COUNTER
+    _blk = ips_block_info()
     _, _flow_now = flow_attribution()
     _tg = _telegram_heartbeat()
     if _tg.get("alive"):
@@ -1080,6 +1297,8 @@ def print_ids_box(waktu, interval_ms, rtt_ms, jitter_ms, packet_rate,
         f"{BO}{RE}IPS RESPONSE{R}",
         f"{YE}├{R} Aksi    : {_color_action(_ips_action_now)}",
         f"{YE}├{R} Counter : {WHI}{_ips_ctr_now}/{IPS_ATTACK_THRESHOLD}{R}",
+        f"{YE}├{R} Blokir  : {WHI}{human_duration(_blk['block_seconds'])}{R}"
+        + (f" {YE}(ke-{_blk['offender_strike']}){R}" if _blk['offender_strike'] else ""),
         f"{YE}├{R} Trafik  : {WHI}{_flow_now.get('observe_pps', 0):.0f} pps{R}",
         f"{YE}└{R} Dibuang : "
         + (f"{RE}{_flow_now.get('drop_pps', 0):.0f} pps{R}" if _flow_now.get('drop_pps') else f"{GR}0 pps{R}"),
@@ -1247,7 +1466,14 @@ def terima_data():
         pred_rf     = predict_rf(X_live)
         pred_xgb    = predict_xgb(X_live)
         temp_status = get_temporary_status(pred_rf, pred_xgb)
+        _features   = (interval_ms, rtt_ms, jitter_ms, packet_rate)
+        xai_observe_sample(_features, temp_status)
         final_st    = update_ids_state(temp_status)
+        if temp_status == "NORMAL" and final_st == "NORMAL":
+            xai_note_normal(_features)
+
+    # Penjelasan XAI dihitung (sekali) hanya bila insiden dikonfirmasi.
+    xai_once = _XaiOnce() if final_st in ("CONFIRMED DOS ATTACK", "DOS ATTACK IN PROGRESS") else None
 
     src_ip = "unknown"
     attribution = "none"
@@ -1289,11 +1515,15 @@ def terima_data():
         xgb_prediction=pred_xgb,
         attack_counter=obs_attack_counter,
         recovery_counter=obs_recovery_counter,
+        explain=xai_once,
     )
 
     # Pertahankan log lama agar integrasi Wazuh tetap berjalan; tambahkan case_id.
     if final_st in ("CONFIRMED DOS ATTACK", "DOS ATTACK IN PROGRESS",
                     "RECOVERY MONITORING", "UNDER MONITORING"):
+        xai_top = None
+        if final_st == "CONFIRMED DOS ATTACK" and xai_once is not None and garda_xai is not None:
+            xai_top = garda_xai.compact_token(xai_once())
         write_ids_alert(
             final_st.replace(" ", "_"),
             src_ip,
@@ -1301,6 +1531,7 @@ def terima_data():
             round(esp32_cpu_load, 1),
             device_id,
             case_id=case_id,
+            xai_top=xai_top,
         )
 
     # Evaluasi counter IPS berdasarkan state IDS terakhir.
@@ -1311,15 +1542,17 @@ def terima_data():
         obs_ips_action = ips_last_action
     obs_block_status = ips_get_set_status_cached(IPS_NFT_SET)
     obs_cooldown_status = ips_get_set_status_cached(IPS_RECENT_SET)
+    obs_block = ips_block_info()
     GARDA.observe_ips_action(
         case_id=case_id,
         ips_counter=obs_ips_counter,
         action=obs_ips_action,
         block_status=obs_block_status,
         cooldown_status=obs_cooldown_status,
-        block_seconds=IPS_BLOCK_SECONDS,
+        block_seconds=obs_block["block_seconds"],
         src_ip=src_ip,
         target_ip=IPS_PROTECTED_IP,
+        offender=obs_block,
     )
 
     with _counters_lock:
@@ -1452,7 +1685,21 @@ def set_label():
     print(f"\n{color}{BO}{'═'*50}{R}")
     print(f"{color}{BO}  📌 LABEL MODE → {new_label.upper()}{R}")
     print(f"{color}{BO}{'═'*50}{R}\n")
-    return jsonify({"status": "ok", "label": current_label}), 200
+    response = {"status": "ok", "label": current_label}
+    if new_label == "dos":
+        # Info untuk skrip uji: bila IP penguji masih diblokir (tangga pelaku
+        # berulang), trafik run ini akan dibuang firewall sejak awal.
+        try:
+            info = ips_block_info()
+            response["ips"] = {
+                "attacker_blocked": ips_get_block_status(),
+                "offender_strikes": OFFENDERS.strikes(IPS_ATTACKER_IP),
+                "next_block_seconds": info["next_block_seconds"],
+                "block_ladder": info["block_ladder"],
+            }
+        except Exception:
+            logging.exception("[LABEL] Gagal membaca status IPS")
+    return jsonify(response), 200
 
 # ─── ENDPOINT /ignore ─────────────────────────────────────
 @app.route("/ignore", methods=["POST"])
@@ -1569,12 +1816,127 @@ def ignore_ips_attack():
         case_id, src_ip
     )
 
+    # Operator menyatakan insiden ini tidak perlu diblokir: riwayat
+    # pelanggaran IP ini dihapus agar tidak menaikkan durasi blokir berikutnya.
+    _offender_reset(src_ip, case_id or None, "operator_ignore")
+
+    with ips_lock:
+        action_now = ips_last_action
     return jsonify({
         "ok": True,
-        "action": ips_last_action,
+        "action": action_now,
         "attacker_ip": src_ip,
         "ignore_active": True,
         "ids_state": current_state
+    }), 200
+
+
+def _offender_reset(src_ip, case_id, reason, **extra):
+    """Hapus riwayat pelanggaran IP dan catat event OFFENDER_RESET."""
+    global ips_current_strike, ips_current_block_seconds
+    try:
+        removed = OFFENDERS.reset(src_ip)
+        with ips_lock:
+            ips_current_strike, ips_current_block_seconds = 0, int(IPS_BLOCK_LADDER[0])
+        emit_event(
+            "OFFENDER_RESET", case_id,
+            src_ip=src_ip, reason=reason, removed_strikes=removed,
+            block_ladder=OFFENDERS.ladder_text(), **extra,
+        )
+        logging.warning("[IPS] Riwayat pelanggaran %s dihapus (%s, %s strike).",
+                        src_ip, reason, removed)
+        return removed
+    except Exception:
+        logging.exception("[IPS] Gagal menghapus riwayat pelanggaran")
+        return None
+
+
+def _loopback_request():
+    if any(request.headers.get(h) for h in _PROXY_HEADERS):
+        return False
+    try:
+        return ipaddress.ip_address(request.remote_addr or "").is_loopback
+    except ValueError:
+        return False
+
+
+# ─── ENDPOINT /ips/reset (operator, hanya dari Pi sendiri) ─────
+@app.route("/ips/reset", methods=["POST"])
+def ips_reset():
+    """
+    Mulai bersih di antara run eksperimen: lepas blokir/memori pelaku
+    berulang untuk IP penguji dan hapus riwayat pelanggarannya.
+    Syarat: token operator, dari 127.0.0.1 (skrip garda-reset-ips), IDS
+    NORMAL, dan penyerang tidak sedang mengirim (kecuali force=true).
+    """
+    global IPS_ATTACK_COUNTER, IPS_BLOCK_TRIGGERED, IPS_IGNORE_ACTIVE
+    global IPS_IGNORE_CASE_ID, ips_last_action
+
+    if not _loopback_request():
+        return jsonify({"ok": False, "error": "local requests only"}), 403
+    if not _operator_token_ok(_supplied_token()):
+        return jsonify({"ok": False, "error": "unauthorized"}), 401
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"ok": False, "error": "invalid JSON"}), 400
+    src_ip = str(data.get("src_ip") or IPS_ATTACKER_IP).strip()
+    force = bool(data.get("force", False))
+    reason = str(data.get("reason") or "operator_reset")[:64]
+    if src_ip != IPS_ATTACKER_IP:
+        return jsonify({"ok": False, "error": "attacker IP not allowed"}), 403
+
+    with ids_lock:
+        current_state = IDS_STATE
+    if current_state != "NORMAL":
+        return jsonify({"ok": False, "error": "attack cycle active; use IGNORE",
+                        "ids_state": current_state}), 409
+    _, flow = flow_attribution()
+    if not force and (flow.get("drop_pps") or 0) >= FLOW_MIN_PPS:
+        return jsonify({"ok": False, "error": "attacker still sending while blocked",
+                        "dropped_pps": flow.get("drop_pps")}), 409
+
+    with ips_lock:
+        block_status = ips_get_block_status()
+        cooldown_status = ips_get_set_status(IPS_RECENT_SET)
+        if block_status is None or cooldown_status is None:
+            return jsonify({"ok": False, "error": "cannot verify nftables state"}), 500
+        commands = []
+        if block_status:
+            commands.append(f"delete element inet {IPS_NFT_TABLE} {IPS_NFT_SET} {{ {src_ip} }}")
+        if cooldown_status:
+            commands.append(f"delete element inet {IPS_NFT_TABLE} {IPS_RECENT_SET} {{ {src_ip} }}")
+        if commands:
+            try:
+                result = _nft_batch(commands)
+            except Exception:
+                logging.exception("[IPS] Exception saat reset")
+                return jsonify({"ok": False, "error": "nftables exception"}), 500
+            if result.returncode != 0:
+                logging.error("[IPS] Reset gagal: %s", result.stderr.strip())
+                return jsonify({"ok": False, "error": "nftables removal failed"}), 500
+        if block_status:
+            ips_last_action = "RESET_UNBLOCKED"
+        elif ips_last_action in ("BLOCKED", "BLOCK_REFRESHED", "BLOCK_EXPIRED"):
+            ips_last_action = "IDLE"
+
+    with ips_counter_lock:
+        IPS_ATTACK_COUNTER = 0
+        IPS_BLOCK_TRIGGERED = False
+        IPS_IGNORE_ACTIVE = False
+        IPS_IGNORE_CASE_ID = None
+
+    removed = _offender_reset(src_ip, GARDA.block_case_id() if block_status else None, reason,
+                              block_removed=bool(block_status),
+                              cooldown_removed=bool(cooldown_status), forced=force)
+    return jsonify({
+        "ok": True,
+        "attacker_ip": src_ip,
+        "block_removed": bool(block_status),
+        "cooldown_removed": bool(cooldown_status),
+        "removed_strikes": removed,
+        "next_block_seconds": int(IPS_BLOCK_LADDER[0]),
     }), 200
 
 
@@ -1615,6 +1977,8 @@ def status():
         "ips_ignore_active": ips_ignored,
         "ips_ignore_case_id": ips_ignore_case,
         "ips_last_action": last_action,
+        "ips_block": ips_block_info(),
+        "xai_ready": XAI_EXPLAINER is not None,
         "csv_file"         : CSV_FILE,
     }), 200
 
@@ -1678,6 +2042,9 @@ def _live_status():
         "confirm_mode": IDS_CONFIRM_MODE,
         "ips_counter": ips_ctr, "ips_threshold": IPS_ATTACK_THRESHOLD,
         "ips_last_action": action, "ips_ignore_active": ignore,
+        "ips_block": ips_block_info(),
+        "offenders": OFFENDERS.snapshot(),
+        "xai_ready": XAI_EXPLAINER is not None,
         "current_label": current_label,
         "flow": flow,
         "telegram": _telegram_heartbeat(),
@@ -1788,6 +2155,9 @@ if __name__ == "__main__":
     print(f"  Recovery thresh : {RECOVERY_NORMAL_THRESHOLD} normal berturut-turut")
     print(f"  Fitur           : INTERVAL | RTT | JITTER | PACKET RATE")
     print(f"  Resource Monitor: {f'{GR}psutil READY{R}' if PSUTIL_READY else f'{YE}psutil NOT FOUND — pip install psutil{R}'}")
+    print(f"  XAI (SHAP)      : {f'{GR}READY{R}' if XAI_EXPLAINER is not None else f'{YE}OFF{R}'}")
+    print(f"  Blokir bertingkat: {' → '.join(human_duration(s) for s in IPS_BLOCK_LADDER)} "
+          f"(jendela {IPS_OFFENDER_WINDOW_SECONDS / 3600:g} jam)")
     print(f"{CY}{'='*60}{R}\n")
 
     try:

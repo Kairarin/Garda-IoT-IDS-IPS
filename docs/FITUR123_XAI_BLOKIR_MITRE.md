@@ -102,6 +102,7 @@ Decoder: sibling baru `xai_top=(\S+)`. Diverifikasi dengan `wazuh-logtest` memak
 | `tests/test_watchdog_extend.py` | watchdog asli dengan counter nft tiruan: serangan terus-menerus tetap diperpanjang, lonjakan 1 sampel diabaikan, pola run 22-12 tidak lagi memperpanjang, ablasi `=1` | lulus |
 | `tests/test_phase_split.py` | pemisah fase dengan data buatan (2 run, jalur ambang + memori pelaku, retransmisi, data lama tanpa `block_active`, folder keluaran aman) | lulus |
 | `tests/test_repeat_runs.py` | `garda-repeat-runs` dengan Pi tiruan (noise ML, retransmisi, sisa koneksi, blokir 600 dtk, reset ditolak, Ctrl+C saat menunggu/serangan, `--sah`, `--audit` = hasil batch) dan aturan sah pada pola 9 run 22-12-2026 | lulus |
+| `tests/test_batch_audit.py` | audit batch dengan data buatan (K reset di tengah serangan, noise ML sebelum trafik, pemulihan terputus, request sesudah blokir, pilot tanpa log, alarm palsu antar-run, CI t/Wilson, xlsx valid, masukan tidak berubah) | lulus (laptop + Pi) |
 | `tests/test_server_e2e.py` | server.py utuh di sandbox Pi (model asli, nft tiruan, semua jalur tulis ke folder sementara): XAI, MITRE, tangga, `/setlabel`, `/status`, keamanan `/ips/reset` (401/403/409), kolom CSV tidak berubah | lulus |
 
 Data riset (`events.jsonl`, telemetri, CSV, `ids_alerts.log`) tidak disentuh oleh uji.
@@ -150,10 +151,26 @@ garda-repeat-runs --audit --date 2026-12-22 --out ~/garda-analysis/audit-2026-12
 
 Skrip tidak mengubah layanan, nftables, atau konfigurasi; ia hanya membaca status/log dan memanggil `garda-reset-ips` serta `dos_attack.py`, sama seperti langkah manual. Pada 22-12-2026 pukul 10:31 aturan perpanjangan 2 sampel mulai berlaku: durasi blokir run sebelum jam itu (run 10:01) tidak sebanding dengan run sesudahnya, sedangkan waktu deteksi dan Auto Block tetap sebanding.
 
+### Audit satu batch: `analysis/garda_batch_audit.py`
+
+Setelah batch `garda-repeat-runs` selesai, `analysis/garda_batch_audit.py` (hanya membaca, library standar) menggabungkan `summary.csv`, log `dos_attack.py` per run, `runs/<id>.json`, `events.jsonl`, telemetri, `phase_rows.csv` dan (opsional) alert Wazuh. Keluarannya: tabel per run (waktu konfirmasi, Telegram, blokir, pemulihan, durasi blokir, request penyerang sebelum/sesudah blokir, CPU ESP32, kelengkapan telemetri, alert Wazuh/MITRE), statistik rata-rata, SD, median, min-maks dan CI 95 % (t) untuk run sah, semua run, dan pilot, recall/FPR per sampel per model beserta pembanding `packet_rate > 5`, serta alarm palsu tingkat sistem antar-run. Opsi `--xlsx` menulis semuanya ke satu file Excel.
+
+```bash
+python3 analysis/garda_phase_split.py --since 2026-12-22T11:15 --until 2026-12-22T12:21 \
+    --csv ~/ids_server/dataset_realtime_log.csv --runs-dir ~/ids_server/runs --out ~/garda-analysis/batch-X
+python3 analysis/garda_batch_audit.py --batch-dir ~/ids_server/batches/<waktu> \
+    --events /var/log/garda-iot/events.jsonl --telemetry /var/log/garda-iot/telemetry.jsonl \
+    --phase-rows ~/garda-analysis/batch-X/phase_rows.csv --runs-dir ~/ids_server/runs \
+    [--alerts wazuh_alerts.jsonl] [--pilot <run_id> ...] --out ~/garda-analysis/batch-X/audit --xlsx
+```
+
+Request "sebelum blokir" diambil dari baris monitor pertama yang pasti dicetak setelah `AUTO_BLOCK` (batas atas); "sesudah blokir" = total akhir dikurangi angka itu.
+
 ## 8. Rollback
 
 - Pi: `sudo bash /var/backups/garda-fitur123-pi-<waktu>/rollback.sh`
 - Wazuh rules/decoder: `sudo bash /var/backups/garda-fitur123-wazuh-<waktu>/rollback.sh`
 - Dashboard: `sudo /var/backups/garda-dashboard-<waktu>/rollback.sh`
 - `garda-repeat-runs`: file baru, hapus dengan `sudo rm /usr/local/bin/garda-repeat-runs`
+- `garda_batch_audit.py`: alat analisis baru di `~/garda-analysis/`, hanya membaca; hapus filenya bila tidak dipakai
 - Aturan perpanjangan 2 sampel: `sudo bash /var/backups/garda-extend-rule-pi-<waktu>/rollback.sh` (atau set `GARDA_BLOCK_EXTEND_SAMPLES=1` lalu restart garda-ids)

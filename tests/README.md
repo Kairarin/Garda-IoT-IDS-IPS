@@ -16,6 +16,7 @@ $PY tests/test_server_e2e.py edge-server ~/ids_server     # server.py utuh di sa
 $PY tests/test_watchdog_extend.py edge-server/server.py   # aturan perpanjangan blokir 2 sampel berturut-turut
 python3 tests/test_phase_split.py analysis                  # pemisah fase dataset (data buatan)
 python3 tests/test_repeat_runs.py deploy/scripts/garda-repeat-runs   # pengulangan run dengan Pi tiruan
+python3 tests/test_batch_audit.py analysis                  # audit batch (data buatan)
 ```
 
 `tests/samples/` berisi event hasil `test_server_e2e.py` (sandbox, bukan data riset);

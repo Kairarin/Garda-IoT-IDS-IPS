@@ -1696,20 +1696,20 @@ def header_rules():
     membungkusnya dengan #markdown-<id> { ... }) dan untuk markdown_css."""
     b = ".osdMarkdown__body"
     return [
-        (b, "display:grid;grid-template-columns:44px minmax(0,1fr) auto;grid-template-rows:auto auto;column-gap:14px;"
+        (b, "display:grid;grid-template-columns:40px minmax(0,1fr) auto;grid-template-rows:auto auto;column-gap:14px;"
             "row-gap:3px;align-items:center;margin:0;padding:2px 4px;font-family:%s;color:%s" % (SANS.replace("Inter UI", '"Inter UI"').replace("Segoe UI", '"Segoe UI"'), INK2)),
-        (b + "::before", "content:'';grid-column:1;grid-row:1 / span 2;width:44px;height:44px;border-radius:11px;"
+        (b + "::before", "content:'';grid-column:1;grid-row:1 / span 2;width:40px;height:40px;border-radius:10px;"
                          "background:rgba(124,196,250,0.14) url(\"%s\") center / 24px 24px no-repeat" % _svg_uri(ICON_SHIELD, ACC, 1.8)),
         (b + " p", "margin:0 !important;line-height:1.25;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis"),
-        (b + " p:nth-of-type(1)", "grid-column:2;grid-row:1;align-self:end;font-size:20px;font-weight:400;color:%s;letter-spacing:-0.01em" % INK2),
+        (b + " p:nth-of-type(1)", "grid-column:2;grid-row:1;align-self:end;font-size:19px;font-weight:400;color:%s;letter-spacing:-0.01em" % INK2),
         (b + " p:nth-of-type(1) strong", "font-weight:700;color:%s" % INK),
         (b + " p:nth-of-type(2)", "grid-column:2;grid-row:2;align-self:start;font-size:12.5px;color:%s" % INK2),
         (b + " p:nth-of-type(3)", "grid-column:3;grid-row:1 / span 2;overflow:visible;display:flex;align-items:center;gap:8px"),
-        (b + " a", "display:inline-flex;align-items:center;height:34px;padding:0 13px;border-radius:8px;background:transparent;"
+        (b + " a", "display:inline-flex;align-items:center;height:32px;padding:0 13px;border-radius:8px;background:transparent;"
                    "color:%s !important;font-size:12.5px;font-weight:500;text-decoration:none !important;white-space:nowrap;"
                    "box-shadow:inset 0 0 0 1px %s;transition:box-shadow .15s ease,color .15s ease" % (INK2, "#2f4560")),
         (b + " a:hover", "color:%s !important;box-shadow:inset 0 0 0 1px %s;text-decoration:none !important" % (INK, ACC)),
-        (b + " a:last-child", "display:inline-flex;align-items:center;gap:10px;height:42px;padding:0 20px 0 16px;border-radius:9px;margin-left:6px;"
+        (b + " a:last-child", "display:inline-flex;align-items:center;gap:10px;height:40px;padding:0 20px 0 16px;border-radius:9px;margin-left:6px;"
                    "background:%s;color:#06121f !important;font-size:14.5px;font-weight:600;text-decoration:none !important;"
                    "white-space:nowrap;box-shadow:0 0 0 1px rgba(124,196,250,0.35),0 6px 18px rgba(62,143,216,0.28);"
                    "transition:background-color .15s ease" % ACC),
@@ -1745,7 +1745,7 @@ def tsvb_header(id_, title):
     return {"id": id_, "type": "visualization", "attributes": {
         "title": title,
         "visState": json.dumps({"title": title, "type": "metrics", "aggs": [], "params": params}, ensure_ascii=False),
-        "uiStateJSON": "{}", "description": "Header dashboard Kokpit + tombol Unduh laporan (TSVB Markdown)", "version": 1,
+        "uiStateJSON": "{}", "description": "", "version": 1,
         "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps({"query": {"query": "", "language": "kuery"}, "filter": []})}},
         "references": [], "migrationVersion": {"visualization": "7.10.0"}}
 

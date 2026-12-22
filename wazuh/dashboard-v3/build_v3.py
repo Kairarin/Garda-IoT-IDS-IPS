@@ -1390,6 +1390,54 @@ def spec_launcher():
     return s
 
 
+
+
+# Markdown, bukan Vega: OSD Wazuh menolak href di Vega ("External URLs are not
+# enabled") kecuali vis_type_vega.enableExternalUrls dinyalakan. Panel Markdown
+# selalu bisa diklik tanpa mengubah konfigurasi dashboard.
+def md_vis(id_, title, text, font=12):
+    return {"id": id_, "type": "visualization", "attributes": {
+        "title": title,
+        "visState": json.dumps({"title": title, "type": "markdown", "aggs": [],
+                                "params": {"markdown": text, "openLinksInNewTab": True, "fontSize": font}},
+                               ensure_ascii=False),
+        "uiStateJSON": "{}", "description": "", "version": 1,
+        "kibanaSavedObjectMeta": {"searchSourceJSON": json.dumps({"query": {"query": "", "language": "kuery"}, "filter": []})}},
+        "references": [], "migrationVersion": {"visualization": "7.10.0"}}
+
+
+def md_launchbar():
+    links = [("⬇ Semua pilihan unduh", REPORTS_DASH)] + [
+        (lab, url) for lab, url in (("Shift 8 jam", PI_REPORTS_URL + "?tpl=shift"),
+                                    ("Harian", PI_REPORTS_URL + "?tpl=harian"),
+                                    ("Mingguan", PI_REPORTS_URL + "?tpl=mingguan"),
+                                    ("Bulanan", PI_REPORTS_URL + "?tpl=bulanan"))]
+    return ("**LAPORAN & LOG** — unduh log & laporan SOC: " +
+            " · ".join("**[%s](%s)**" % (a, b) for a, b in links))
+
+
+def md_launcher():
+    pi = "\n".join("| **[%s](%s)** | %s |" % (a, c, b) for a, b, c in PI_TEMPLATES)
+    wz = "\n".join("| **[%s](%s)** | %s |" % (a, c, b) for a, b, c in WAZUH_SEARCHES)
+    return """### ⬇ Unduh dari Raspberry Pi — lengkap, waktu = jam Pi
+CSV + JSONL asli + laporan HTML siap cetak ke PDF + SHA256SUMS. Periode SOC 1·3·6 jam, shift 8·12 jam,
+harian, 7·14 hari, 30 hari; bisa dipecah per jam/shift/hari/minggu. **Hanya bisa dibuka lewat Tailscale.**
+
+| Template | Isi |
+|---|---|
+%s
+
+### Dari Wazuh — CSV per kategori
+Klik kategori → Discover terbuka → menu **Reporting** (kanan atas) → **Download CSV**. Maks 10.000 baris;
+kolom pertama `data.timestamp` = jam Pi (jam VM Wazuh pernah salah).
+Laporan otomatis harian: **[Reporting → Create](%s)** → sumber *Saved search* → jadwal *Daily*.
+
+| Kategori | Catatan |
+|---|---|
+%s
+""" % (pi, REPORTING, wz)
+
+
 # ======================================================================
 # saved objects
 # ======================================================================
@@ -1431,7 +1479,7 @@ def dashboard(panels, id_="garda-soc-dashboard", title="GARDA-IoT · SOC near re
 
 
 LAYOUT = [  # (spec name, vis id, title, x, y, w, h)
-    ("launchbar", "garda-vega-launchbar", "GARDA · Laporan & Log (tombol)", 0, 0, 48, 3),
+    ("launchbar", "garda-md-launchbar", "GARDA · Laporan & Log (tombol)", 0, 0, 48, 3),
     ("status", "garda-vega-status", "GARDA · Status langsung", 0, 3, 48, 8),
     ("telemetry", "garda-vega-telemetry", "GARDA · Telemetri near real-time", 0, 11, 48, 20),
     ("timeline", "garda-vega-timeline", "GARDA · Timeline insiden", 0, 31, 30, 15),
@@ -1454,9 +1502,10 @@ def export_searches():
 def build():
     specs = {"status": spec_status(), "telemetry": spec_telemetry(), "timeline": spec_timeline(),
              "counts": spec_counts(), "threat": spec_threat(), "incidents": spec_incidents(), "rawtable": spec_rawtable(),
-             "launchbar": spec_launchbar(), "launcher": spec_launcher()}
+             "launchbar": spec_launchbar(), "launcher": spec_launcher()}   # Vega: hanya pratinjau
     specs = {k: rooted(v_) for k, v_ in specs.items()}
-    objs = [vis(vid, title, specs[name]) for name, vid, title, *_ in LAYOUT]
+    objs = [md_vis(vid, title, md_launchbar(), 13) if name == "launchbar" else vis(vid, title, specs[name])
+            for name, vid, title, *_ in LAYOUT]
     objs += [
         search("garda-search-incidents", "GARDA · Log insiden", INCIDENT_QUERY,
                ["data.event_name", "data.case_id", "data.src_ip", "data.target_ip", "rule.level", "rule.description"]),
@@ -1465,8 +1514,8 @@ def build():
                 "data.rf_prediction", "data.xgb_prediction", "data.attack_counter", "data.ips_action", "data.src_ip"]),
         dashboard([("visualization", vid, x, y, w, h) for _, vid, _, x, y, w, h in LAYOUT]),
         *export_searches(),
-        vis("garda-vega-launcher", "GARDA · Laporan & Log", specs["launcher"]),
-        dashboard([("visualization", "garda-vega-launcher", 0, 0, 48, 15),
+        md_vis("garda-md-launcher", "GARDA · Laporan & Log", md_launcher(), 13),
+        dashboard([("visualization", "garda-md-launcher", 0, 0, 48, 15),
                    ("search", "garda-export-insiden", 0, 15, 48, 14),
                    ("search", "garda-export-notifikasi", 0, 29, 24, 13),
                    ("search", "garda-export-operator", 24, 29, 24, 13),

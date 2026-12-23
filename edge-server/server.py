@@ -24,6 +24,7 @@ import pandas as pd
 import numpy as np
 import os, time, queue, threading, csv, logging, atexit, json
 import ipaddress
+import math
 import secrets
 from datetime import datetime
 from datetime import timezone
@@ -1497,6 +1498,10 @@ def health():
     return "ok", 200
 
 # ─── ENDPOINT /data ──────────────────────────────────────
+_NUMERIC_FIELDS = ("timestamp", "interval_ms", "rtt_ms", "jitter_ms", "packet_rate", "heap_usage", "cpu_load",
+                   "http_success_rate", "communication_loss", "timeout_rate", "network_health")
+
+
 @app.route("/data", methods=["POST"])
 def terima_data():
     global current_label
@@ -1520,8 +1525,14 @@ def terima_data():
         sig_ok = True
 
     data = request.get_json(silent=True)
-    if not data:
+    if not data or not isinstance(data, dict):
         return jsonify({"status": "error"}), 400
+    # Angka diperiksa SEBELUM nomor urut dicatat: sampel rusak tidak memakan seq
+    # dan tidak pernah sampai ke model (NaN/teks -> 400, bukan 500).
+    for _field in _NUMERIC_FIELDS:
+        _v = data.get(_field, 0)
+        if isinstance(_v, bool) or not isinstance(_v, (int, float)) or not math.isfinite(_v):
+            return jsonify({"status": "error", "error": f"bad field: {_field}"}), 400
 
     device_id   = data.get("device_id",   "unknown")
     esp_ts      = data.get("timestamp",    0)

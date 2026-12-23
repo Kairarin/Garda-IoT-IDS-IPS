@@ -14,6 +14,7 @@ $PY tests/test_obs.py edge-server                         # observability (Linux
 $PY tests/test_telegram_format.py alerting/telegram_webhook.py tests/xai_sample.json
 $PY tests/test_server_e2e.py edge-server ~/ids_server     # server.py utuh di sandbox (Flask test client)
 $PY tests/test_telemetry_v2.py edge-server ~/ids_server   # dataset v2: HMAC, anti-replay, kolom gerbang, CSV v2
+$PY tests/test_server_http.py edge-server ~/ids_server      # proses server sungguhan di port 5055 (sandbox), termasuk kill -9
 $PY tests/test_watchdog_extend.py edge-server/server.py   # aturan perpanjangan blokir 2 sampel berturut-turut
 python3 tests/test_phase_split.py analysis                  # pemisah fase dataset (data buatan)
 python3 tests/test_repeat_runs.py deploy/scripts/garda-repeat-runs   # pengulangan run dengan Pi tiruan

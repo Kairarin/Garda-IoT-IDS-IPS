@@ -97,7 +97,16 @@ def label_is_dos(port):
         return False
 
 
-def window(dev, esp, kind, value, jitter, minutes, reason):
+def recover_tag():
+    """Listrik mati / service dimatikan paksa di tengah jendela: tag netem
+    tertinggal di session.json. Kembalikan ke tag sebelumnya saat mulai lagi."""
+    cur = session_get()
+    if cur.get("by") == "garda-netem":
+        session_set(cur.get("restore") or {})
+        log({"event": "netem_off", "tag": cur.get("tag"), "reason": "recovered_after_restart"})
+
+
+def window(dev, esp, kind, value, jitter, minutes, reason, stop=None):
     tag_before = session_get()
     tag = f"normal-netem-{kind}{value}"
     apply(dev, esp, kind, value, jitter)
@@ -106,7 +115,9 @@ def window(dev, esp, kind, value, jitter, minutes, reason):
     log({"event": "netem_on", "tag": tag, "kind": kind, "value": value, "jitter": jitter, "minutes": minutes, "reason": reason})
     print(f"[OK] {tag} selama {minutes:.0f} menit")
     try:
-        time.sleep(minutes * 60)
+        end = time.monotonic() + minutes * 60
+        while time.monotonic() < end and not (stop and stop["flag"]):
+            time.sleep(min(2, max(0.05, end - time.monotonic())))
     finally:
         clear(dev, quiet=True)
         session_set(tag_before if tag_before else {})
@@ -116,6 +127,8 @@ def window(dev, esp, kind, value, jitter, minutes, reason):
 def schedule(dev, esp, port):
     stop = {"flag": False}
     signal.signal(signal.SIGTERM, lambda *_: stop.update(flag=True))
+    clear(dev, quiet=True)
+    recover_tag()
     while not stop["flag"]:
         day = datetime.now().date()
         rng = random.Random(int(day.strftime("%Y%m%d")) * 7 + 3)
@@ -134,7 +147,7 @@ def schedule(dev, esp, port):
             if label_is_dos(port):
                 log({"event": "netem_skip", "reason": "label_dos"})
                 continue
-            window(dev, esp, kind, value, jitter, minutes, "jadwal")
+            window(dev, esp, kind, value, jitter, minutes, "jadwal", stop)
         while not stop["flag"] and datetime.now().date() == day:
             time.sleep(30)
     clear(dev, quiet=True)

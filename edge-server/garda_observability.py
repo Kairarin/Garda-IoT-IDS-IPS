@@ -109,6 +109,7 @@ def emit_event(event_name: str, case_id: str | None = None, **fields: Any) -> di
     if event_name in {
         'DOS_CONFIRMED', 'AUTO_BLOCK', 'AUTO_BLOCK_FAILED', 'BLOCK_EXPIRED',
         'UNBLOCK_APPLIED', 'BLOCK_EXTENDED', 'BLOCK_NO_LONGER_ACTIVE',
+        'TELEMETRY_AUTH_FAILED', 'TELEMETRY_REPLAY_REJECTED',
     }:
         category = 'security_event'
     elif event_name.startswith('TELEGRAM_'):
@@ -334,6 +335,7 @@ class GardaObservability:
         dropped_pps: float | None = None, ips_action: str | None = None,
         block_active: bool | None = None, label: str | None = None,
         run_id: str | None = None, scenario: str | None = None,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         timestamp, ts_unix = _now()
         record = {
@@ -377,6 +379,10 @@ class GardaObservability:
             'run_id': run_id,
             'scenario': scenario,
         }
+        if extra:
+            # Dataset v2: kolom tambahan (firmware v7 + gerbang). Kolom lama tidak ditimpa.
+            for key, value in extra.items():
+                record.setdefault(key, value)
         _append_jsonl(TELEMETRY_FILE, record)
         if case_id:
             case_path = _case_data_path(case_id, 'telemetry')

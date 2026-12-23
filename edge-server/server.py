@@ -38,6 +38,8 @@ from garda_observability import emit_event,  GardaObservability, read_events, re
 GARDA = GardaObservability()
 # Durasi blokir bertingkat untuk pelaku berulang (tanpa dependensi luar).
 from garda_offenders import OffenderLedger, parse_ladder, human_duration
+from garda_gateway import GatewayMeter
+from garda_seqguard import SeqGuard, ACCEPT as SEQ_ACCEPT
 # Penjelasan alert (SHAP). Bila gagal dimuat, deteksi tetap berjalan tanpa XAI.
 try:
     import garda_xai
@@ -131,7 +133,9 @@ def cfg(key, default):
     return value
 
 
-CSV_FILE      = cfg("GARDA_CSV_FILE", "dataset_realtime_log.csv")
+# Dataset v2 (firmware v7 + gerbang): skema CSV bertambah, jadi file bawaan baru
+# supaya file v1 (dataset_realtime_log.csv) tidak tercampur.
+CSV_FILE      = cfg("GARDA_CSV_FILE", "dataset_v2_realtime_log.csv")
 PORT          = cfg("GARDA_PORT", 5000)
 
 ESP32_IP      = cfg("GARDA_ESP32_IP", "192.168.1.76")
@@ -159,7 +163,59 @@ DATA_ALLOWED_IPS = frozenset(
     x.strip() for x in cfg("GARDA_DATA_ALLOWED_IPS", "").split(",") if x.strip()
 )
 # Kunci HMAC telemetri ESP32. Kosong = tidak diperiksa (firmware lama).
+# Disarankan disimpan di file (root:zidan 640), bukan di garda.env yang 644.
 TELEMETRY_HMAC_KEY = cfg("GARDA_TELEMETRY_KEY", "")
+TELEMETRY_KEY_FILE = cfg("GARDA_TELEMETRY_KEY_FILE", "/etc/garda-iot/telemetry.key")
+if not TELEMETRY_HMAC_KEY and TELEMETRY_KEY_FILE:
+    try:
+        with open(TELEMETRY_KEY_FILE, encoding="utf-8") as _kf:
+            TELEMETRY_HMAC_KEY = _kf.read().strip()
+    except OSError:
+        pass
+# Fitur 4 (anti-replay): firmware v7 mengirim boot + seq. 1 = tolak sampel tanpa seq.
+TELEMETRY_REQUIRE_SEQ = cfg("GARDA_TELEMETRY_REQUIRE_SEQ", False)
+SEQ_GUARD = SeqGuard(cfg("GARDA_SEQ_STATE_FILE", "telemetry_seq_state.json"),
+                     require_seq=TELEMETRY_REQUIRE_SEQ)
+_auth_stats = {"bad_signature": 0, "accepted": 0}
+_auth_event_at = {}
+
+# Dataset v2: akuntansi lalu lintas di gerbang (table inet garda_gw, hanya counter).
+GATEWAY = GatewayMeter(enabled=cfg("GARDA_GATEWAY_METER", True),
+                       interval=cfg("GARDA_GATEWAY_INTERVAL", 1.0)).start()
+
+# Penanda sesi rekaman (garda-session): skenario normal, uji, dll.
+SESSION_FILE = cfg("GARDA_SESSION_FILE", "/var/lib/garda-iot/session.json")
+_session_cache = {"mtime": None, "tag": None}
+
+
+def current_session_tag():
+    """Tag sesi rekaman aktif dari SESSION_FILE (dibaca ulang hanya bila berubah)."""
+    try:
+        mtime = os.path.getmtime(SESSION_FILE)
+    except OSError:
+        _session_cache.update(mtime=None, tag=None)
+        return None
+    if mtime != _session_cache["mtime"]:
+        tag = None
+        try:
+            with open(SESSION_FILE, encoding="utf-8") as f:
+                tag = (json.load(f) or {}).get("tag")
+        except Exception:
+            tag = None
+        _session_cache.update(mtime=mtime, tag=(str(tag)[:64] if tag else None))
+    return _session_cache["tag"]
+
+
+def _auth_event(name, **fields):
+    """Event keamanan telemetri, paling banyak satu per menit per jenis."""
+    now = time.monotonic()
+    if now - _auth_event_at.get(name, -1e9) < 60:
+        return
+    _auth_event_at[name] = now
+    try:
+        emit_event(name, None, target_ip=ESP32_IP, **fields)
+    except Exception:
+        logging.exception("[AUTH] gagal mencatat %s", name)
 ids_test_state_lock = threading.Lock()
 ids_test_source_ip = None
 ids_test_registered_at = 0.0
@@ -187,6 +243,11 @@ CSV_COLUMNS = [
     "communication_loss",
     "timeout_rate",
     "network_health",
+    # ── Dataset v2 (firmware v7 + gerbang Pi) — di bagian akhir ──
+    "fw_version", "boot_id", "seq", "seq_gap", "probe_ok", "sig_ok",
+    "gw_ok", "gw_pps", "gw_kbps", "gw_syn_ps", "gw_newconn_ps", "gw_resp_pps",
+    "gw_rst_ps", "gw_flows", "gw_srcs", "gw_top_src", "gw_top_src_pps",
+    "block_active", "ips_enabled", "run_id", "scenario", "session",
 ]
 
 FEATURE_COLS = ["interval_ms", "rtt_ms", "jitter_ms", "packet_rate"]
@@ -1444,13 +1505,19 @@ def terima_data():
     if DATA_ALLOWED_IPS and (request.remote_addr or "") not in DATA_ALLOWED_IPS:
         return jsonify({"status": "error", "error": "source not allowed"}), 403
 
+    sig_ok = None
     if TELEMETRY_HMAC_KEY:
         supplied_sig = request.headers.get("X-GARDA-Signature", "")
         expected_sig = hmac.new(
             TELEMETRY_HMAC_KEY.encode("utf-8"), request.get_data(), hashlib.sha256
         ).hexdigest()
         if not hmac.compare_digest(supplied_sig, expected_sig):
+            _auth_stats["bad_signature"] += 1
+            _auth_event("TELEMETRY_AUTH_FAILED", src_ip=request.remote_addr or "unknown",
+                        reason="bad_signature" if supplied_sig else "missing_signature",
+                        rejected_total=_auth_stats["bad_signature"])
             return jsonify({"status": "error", "error": "bad signature"}), 401
+        sig_ok = True
 
     data = request.get_json(silent=True)
     if not data:
@@ -1458,10 +1525,34 @@ def terima_data():
 
     device_id   = data.get("device_id",   "unknown")
     esp_ts      = data.get("timestamp",    0)
+
+    # Fitur 4: nomor urut (boot + seq). Duplikat (percobaan ulang ESP32) tidak
+    # diproses dua kali; replay dan boot lama ditolak.
+    boot_id = data.get("boot")
+    seq_no = data.get("seq")
+    verdict, seq_gap = SEQ_GUARD.check(str(device_id), boot_id, seq_no)
+    if verdict == "duplicate":
+        return jsonify({"status": "duplicate"}), 200
+    if verdict not in SEQ_ACCEPT:
+        _auth_event("TELEMETRY_REPLAY_REJECTED", src_ip=request.remote_addr or "unknown",
+                    reason=verdict, boot_id=str(boot_id)[:16], seq=seq_no,
+                    rejected_total=SEQ_GUARD.counts.get(verdict, 0))
+        return jsonify({"status": "error", "error": verdict}), (400 if verdict == "missing_seq" else 409)
+    if verdict == "new_boot":
+        try:
+            emit_event("DEVICE_BOOT_SEEN", None, device_id=str(device_id), boot_id=str(boot_id)[:16],
+                       seq=seq_no, fw_version=str(data.get("fw", ""))[:16])
+        except Exception:
+            logging.exception("[AUTH] gagal mencatat DEVICE_BOOT_SEEN")
+    _auth_stats["accepted"] += 1
+
     interval_ms = int(data.get("interval_ms",  0))
     rtt_ms      = int(data.get("rtt_ms",       0))
     jitter_ms   = int(data.get("jitter_ms",    0))
     packet_rate = float(data.get("packet_rate",  0.0))
+    probe_ok    = data.get("probe_ok")
+    probe_ok    = int(probe_ok) if isinstance(probe_ok, (int, float)) else None
+    fw_version  = str(data.get("fw", ""))[:16] or None
 
     esp32_heap_usage = float(data.get("heap_usage", 0.0))
     esp32_cpu_load   = float(data.get("cpu_load",   0.0))
@@ -1634,6 +1725,17 @@ def terima_data():
         "timeout_rate"       : round(timeout_rate,       1),
         "network_health"     : round(network_health,     1),
     }
+    gw = GATEWAY.snapshot()
+    session_tag = current_session_tag()
+    v2 = {
+        "fw_version": fw_version, "boot_id": (str(boot_id)[:16] if boot_id is not None else None),
+        "seq": seq_no if isinstance(seq_no, int) else None, "seq_gap": seq_gap,
+        "probe_ok": probe_ok, "sig_ok": sig_ok,
+        **gw,
+        "block_active": obs_block_status, "ips_enabled": bool(IPS_ENABLED),
+        "run_id": current_run_id, "scenario": current_scenario, "session": session_tag,
+    }
+    row.update(v2)
     _, flow_info = flow_attribution()
     GARDA.write_telemetry(
         row, case_id, src_ip,
@@ -1649,6 +1751,8 @@ def terima_data():
         ips_threshold=IPS_ATTACK_THRESHOLD,
         ids_threshold=ATTACK_CONFIRM_THRESHOLD,
         recovery_threshold=RECOVERY_NORMAL_THRESHOLD,
+        extra={k: v for k, v in v2.items()
+               if k not in ("block_active", "run_id", "scenario")},
     )
 
     try:
@@ -2003,6 +2107,10 @@ def status():
                             "ignored_bursts": _extend_stats["ignored_bursts"]},
         "xai_ready": XAI_EXPLAINER is not None,
         "csv_file"         : CSV_FILE,
+        "telemetry_auth"   : {"hmac_enabled": bool(TELEMETRY_HMAC_KEY), **_auth_stats,
+                              "sequence": SEQ_GUARD.status()},
+        "gateway"          : GATEWAY.status(),
+        "session"          : current_session_tag(),
     }), 200
 
 # ─── GARDA OBSERVABILITY READ-ONLY API ────────────────────

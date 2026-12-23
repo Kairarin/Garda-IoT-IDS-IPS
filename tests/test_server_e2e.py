@@ -28,7 +28,7 @@ os.makedirs(LOG)
 os.makedirs(STATE)
 
 # ---- salinan sandbox dengan jalur tulis dialihkan
-for name in ("garda_xai.py", "garda_offenders.py", "dashboard.html"):
+for name in ("garda_xai.py", "garda_offenders.py", "garda_gateway.py", "garda_seqguard.py", "dashboard.html"):
     shutil.copy(os.path.join(SRC, name), SB)
 obs = open(os.path.join(SRC, "garda_observability.py"), encoding="utf-8").read()
 assert obs.count("Path('/var/log/garda-iot')") == 1 and obs.count("Path('/var/lib/garda-iot')") == 1
@@ -52,6 +52,9 @@ with open(os.path.join(SB, "garda.env"), "w") as f:
         "GARDA_IPS_ENABLED=0",            # watchdog tidak dijalankan; IPS diaktifkan manual + nft tiruan
         "GARDA_ATTACKER_IP=10.200.0.2", "GARDA_CONFIRM_K=10", "GARDA_RECOVERY_R=5",
         "GARDA_BLOCK_LADDER=60,600,3600", "GARDA_OFFENDER_WINDOW_SECONDS=86400",
+        # dataset v2: tanpa kunci HMAC (file tidak ada), tanpa pembaca nft, status di sandbox
+        f"GARDA_TELEMETRY_KEY_FILE={SB}/tidak-ada.key", "GARDA_GATEWAY_METER=0",
+        f"GARDA_SEQ_STATE_FILE={SB}/seq.json", f"GARDA_SESSION_FILE={SB}/session.json",
     ]) + "\n")
 os.environ["GARDA_ENV_FILE"] = os.path.join(SB, "garda.env")
 os.environ["COLUMNS"] = "130"

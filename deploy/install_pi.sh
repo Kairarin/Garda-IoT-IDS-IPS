@@ -65,7 +65,8 @@ ok "Python server: $PY"
 
 for f in edge-server/server.py edge-server/garda_observability.py edge-server/dos_attack.py \
          edge-server/garda_attack_common.py edge-server/syn_flood.py edge-server/slowloris.py \
-         edge-server/garda_xai.py edge-server/garda_offenders.py deploy/scripts/garda-reset-ips \
+         edge-server/garda_xai.py edge-server/garda_offenders.py edge-server/garda_gateway.py \
+         edge-server/garda_seqguard.py edge-server/garda_benign_client.py deploy/scripts/garda-reset-ips \
          deploy/scripts/garda-repeat-runs alerting/telegram_webhook.py alerting/ids_alert.py; do
   "$PY" -m py_compile "$REPO/$f" || die "Syntax error di $f"
 done
@@ -96,7 +97,8 @@ backup() {  # backup <path>  (file atau folder; dicatat walau tidak ada)
 }
 for p in "$LIVE_DIR/server.py" "$LIVE_DIR/garda_observability.py" "$LIVE_DIR/dos_attack.py" \
          "$LIVE_DIR/garda_attack_common.py" "$LIVE_DIR/syn_flood.py" "$LIVE_DIR/slowloris.py" \
-         "$LIVE_DIR/garda_xai.py" "$LIVE_DIR/garda_offenders.py" /usr/local/bin/garda-reset-ips \
+         "$LIVE_DIR/garda_xai.py" "$LIVE_DIR/garda_offenders.py" "$LIVE_DIR/garda_gateway.py" \
+         "$LIVE_DIR/garda_seqguard.py" /usr/local/bin/garda-reset-ips \
          /usr/local/bin/garda-repeat-runs \
          "$LIVE_DIR/dashboard.html" /opt/garda-iot /usr/local/bin/telegram_webhook.py \
          /var/ossec/active-response/bin/ids_alert.py /etc/systemd/system/telegram-webhook.service \
@@ -203,6 +205,8 @@ install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/server.py" "
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_observability.py" "$LIVE_DIR/garda_observability.py"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_xai.py" "$LIVE_DIR/garda_xai.py"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_offenders.py" "$LIVE_DIR/garda_offenders.py"
+# Dataset v2: modul wajib server.py (counter gerbang + anti-replay)
+install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_gateway.py" "$REPO/edge-server/garda_seqguard.py" "$LIVE_DIR/"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/dashboard.html" "$LIVE_DIR/dashboard.html"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 755 "$REPO/edge-server/dos_attack.py" "$LIVE_DIR/dos_attack.py"
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 644 "$REPO/edge-server/garda_attack_common.py" "$LIVE_DIR/garda_attack_common.py"
@@ -210,11 +214,13 @@ install -o "$GARDA_USER" -g "$GARDA_USER" -m 755 "$REPO/edge-server/syn_flood.py
 install -o "$GARDA_USER" -g "$GARDA_USER" -m 755 "$REPO/edge-server/slowloris.py" "$LIVE_DIR/slowloris.py"
 install -d -m 755 /opt/garda-iot /opt/garda-iot/deploy/scripts /opt/garda-iot/deploy/nftables
 install -m 644 "$REPO/edge-server/garda_observability.py" /opt/garda-iot/garda_observability.py
-install -m 644 "$REPO/edge-server/garda_xai.py" "$REPO/edge-server/garda_offenders.py" /opt/garda-iot/
+install -m 644 "$REPO/edge-server/garda_xai.py" "$REPO/edge-server/garda_offenders.py" "$REPO/edge-server/garda_gateway.py" \
+        "$REPO/edge-server/garda_seqguard.py" "$REPO/edge-server/garda_benign_client.py" /opt/garda-iot/
 install -m 644 "$REPO/edge-server/dashboard.html" /opt/garda-iot/dashboard.html
 install -m 644 "$REPO/edge-server/garda_reports.py" "$REPO/edge-server/garda_reports.html" /opt/garda-iot/
-install -m 755 "$REPO/deploy/scripts/setup_namespace.sh" "$REPO/deploy/scripts/setup_nftables.sh" /opt/garda-iot/deploy/scripts/
-install -m 644 "$REPO/deploy/nftables/ids_ips_auto.nft.template" /opt/garda-iot/deploy/nftables/
+install -m 755 "$REPO/deploy/scripts/setup_namespace.sh" "$REPO/deploy/scripts/setup_nftables.sh" \
+        "$REPO/deploy/scripts/setup_gateway.sh" "$REPO/deploy/scripts/setup_benign_ns.sh" /opt/garda-iot/deploy/scripts/
+install -m 644 "$REPO/deploy/nftables/ids_ips_auto.nft.template" "$REPO/deploy/nftables/garda_gw.nft.template" /opt/garda-iot/deploy/nftables/
 install -m 750 "$REPO/alerting/telegram_webhook.py" /usr/local/bin/telegram_webhook.py
 if [ -d /var/ossec/active-response/bin ]; then
   install -o root -g wazuh -m 750 "$REPO/alerting/ids_alert.py" /var/ossec/active-response/bin/ids_alert.py

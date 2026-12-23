@@ -1,0 +1,63 @@
+# GARDA-IoT · akuntansi lalu lintas di gerbang (dataset v2)
+# Dibuat otomatis oleh deploy/scripts/setup_gateway.sh (placeholder diganti dari garda.env).
+# Hanya MENGHITUNG (policy accept, tanpa drop): tidak mengubah lalu lintas apa pun.
+#
+# Arah "ke ESP32" (permintaan dari perangkat lain atau dari Pi sendiri), kecuali
+# balasan server GARDA ke ESP32 (sport __PI_PORT__):
+#   gw_to_esp     paket + byte
+#   gw_syn        SYN murni (awal koneksi TCP)
+#   gw_newconn    koneksi baru menurut conntrack
+#   @srcs         paket per IP sumber (aktif 2 menit terakhir)
+#   @flows        koneksi TCP (IP sumber . port sumber) yang aktif 15 detik terakhir
+# Arah "dari ESP32" (balasan web server ESP32), kecuali telemetri ESP32 ke Pi (dport __PI_PORT__):
+#   gw_from_esp   paket + byte
+#   gw_rst_from_esp  RST dari ESP32
+# Rantai forward memakai prioritas filter - 20, jadi dihitung SEBELUM IPS (ids_ips_auto,
+# filter - 10) membuang paket: nilai ini adalah beban yang ditawarkan penyerang.
+table inet garda_gw {
+	set srcs {
+		type ipv4_addr
+		size 1024
+		flags dynamic,timeout
+		timeout 2m
+		counter
+	}
+
+	set flows {
+		type ipv4_addr . inet_service
+		size 4096
+		flags dynamic,timeout
+		timeout 15s
+	}
+
+	chain acct_to {
+		counter comment "gw_to_esp"
+		tcp flags & (fin | syn | rst | ack) == syn counter comment "gw_syn"
+		ct state new counter comment "gw_newconn"
+		update @srcs { ip saddr }
+		meta l4proto tcp update @flows { ip saddr . tcp sport }
+	}
+
+	chain acct_from {
+		counter comment "gw_from_esp"
+		tcp flags & rst == rst counter comment "gw_rst_from_esp"
+	}
+
+	chain gw_forward {
+		type filter hook forward priority filter - 20; policy accept;
+		ip daddr __ESP32_IP__ jump acct_to
+		ip saddr __ESP32_IP__ jump acct_from
+	}
+
+	chain gw_output {
+		type filter hook output priority filter - 20; policy accept;
+		ip daddr __ESP32_IP__ tcp sport __PI_PORT__ return
+		ip daddr __ESP32_IP__ jump acct_to
+	}
+
+	chain gw_input {
+		type filter hook input priority filter - 20; policy accept;
+		ip saddr __ESP32_IP__ tcp dport __PI_PORT__ return
+		ip saddr __ESP32_IP__ jump acct_from
+	}
+}

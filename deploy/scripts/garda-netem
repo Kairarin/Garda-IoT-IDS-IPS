@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""GARDA-IoT · gangguan jaringan terkendali untuk data NORMAL (dataset v2).
+
+Menambah delay/loss HANYA pada paket Pi -> ESP32 di antarmuka AP (tc netem
+pada satu pita qdisc prio yang dipilih filter tujuan = IP ESP32). Lalu lintas
+lain tidak tersentuh. Dipakai untuk merekam kondisi "jaringan lambat tetapi
+tidak diserang", yang dulu memicu salah tebak ML.
+
+  sudo garda-netem apply --delay 100 --jitter 25          # manual
+  sudo garda-netem apply --loss 2
+  sudo garda-netem clear
+  sudo garda-netem status
+  sudo garda-netem schedule                               # jadwal acak harian (dipakai service)
+Setiap perubahan dicatat ke /var/log/garda-iot/sessions.jsonl (event netem_on/netem_off)
+dan tag sesi diubah ke normal-netem-<jenis>, lalu dikembalikan ke tag sebelumnya.
+Mode schedule: 4 jendela/hari, 20-40 menit, jenis acak (seed = tanggal), tidak
+pernah aktif saat label = dos (serangan uji berjalan).
+"""
+import argparse
+import json
+import os
+import random
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+from datetime import datetime, timedelta
+
+ENV = "/etc/garda-iot/garda.env"
+LOG = "/var/log/garda-iot/sessions.jsonl"
+SESSION = "/var/lib/garda-iot/session.json"
+KINDS = [("delay", 30, 8), ("delay", 60, 15), ("delay", 100, 25), ("delay", 200, 50), ("loss", 2, 0), ("loss", 5, 0)]
+
+
+def env():
+    vals = {}
+    try:
+        for line in open(ENV, encoding="utf-8"):
+            line = line.split(" #")[0].strip()
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                vals[k.strip()] = v.strip().strip('"')
+    except OSError:
+        pass
+    return vals
+
+
+def sh(*cmd, check=True):
+    return subprocess.run(list(cmd), capture_output=True, text=True, check=check)
+
+
+def log(entry):
+    entry = {"ts": round(time.time(), 3), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"), **entry}
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def session_get():
+    try:
+        return json.load(open(SESSION, encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def session_set(data):
+    tmp = SESSION + ".tmp"
+    json.dump(data, open(tmp, "w", encoding="utf-8"))
+    os.chmod(tmp, 0o664)
+    os.replace(tmp, SESSION)
+
+
+def clear(dev, quiet=False):
+    r = sh("tc", "qdisc", "del", "dev", dev, "root", check=False)
+    if not quiet:
+        print("[OK] netem dilepas" if r.returncode == 0 else "[--] tidak ada qdisc GARDA di " + dev)
+
+
+def apply(dev, esp, kind, value, jitter):
+    clear(dev, quiet=True)
+    sh("tc", "qdisc", "add", "dev", dev, "root", "handle", "1:", "prio", "bands", "4",
+       "priomap", "1", "2", "2", "2", "1", "2", "0", "0", "1", "1", "1", "1", "1", "1", "1", "1")
+    if kind == "delay":
+        args = ["delay", f"{value}ms"] + ([f"{jitter}ms", "distribution", "normal"] if jitter else [])
+    else:
+        args = ["loss", f"{value}%"]
+    sh("tc", "qdisc", "add", "dev", dev, "parent", "1:4", "handle", "40:", "netem", *args)
+    sh("tc", "filter", "add", "dev", dev, "parent", "1:0", "protocol", "ip", "prio", "1",
+       "u32", "match", "ip", "dst", f"{esp}/32", "flowid", "1:4")
+
+
+def label_is_dos(port):
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/status", timeout=3) as r:
+            return json.load(r).get("current_label") == "dos"
+    except Exception:
+        return False
+
+
+def window(dev, esp, kind, value, jitter, minutes, reason):
+    tag_before = session_get()
+    tag = f"normal-netem-{kind}{value}"
+    apply(dev, esp, kind, value, jitter)
+    session_set({"tag": tag, "since": round(time.time(), 3), "note": f"{reason}: {kind} {value} (+/-{jitter})",
+                 "by": "garda-netem", "restore": tag_before})
+    log({"event": "netem_on", "tag": tag, "kind": kind, "value": value, "jitter": jitter, "minutes": minutes, "reason": reason})
+    print(f"[OK] {tag} selama {minutes:.0f} menit")
+    try:
+        time.sleep(minutes * 60)
+    finally:
+        clear(dev, quiet=True)
+        session_set(tag_before if tag_before else {})
+        log({"event": "netem_off", "tag": tag})
+
+
+def schedule(dev, esp, port):
+    stop = {"flag": False}
+    signal.signal(signal.SIGTERM, lambda *_: stop.update(flag=True))
+    while not stop["flag"]:
+        day = datetime.now().date()
+        rng = random.Random(int(day.strftime("%Y%m%d")) * 7 + 3)
+        base = datetime.combine(day, datetime.min.time())
+        plan = sorted((base + timedelta(minutes=rng.uniform(0, 24 * 60 - 45)), rng.choice(KINDS), rng.uniform(20, 40))
+                      for _ in range(4))
+        log({"event": "netem_plan", "day": str(day),
+             "windows": [{"start": s.strftime("%H:%M"), "kind": k[0], "value": k[1], "minutes": round(m)} for s, k, m in plan]})
+        for start, (kind, value, jitter), minutes in plan:
+            while not stop["flag"] and datetime.now() < start:
+                time.sleep(min(30, max(1, (start - datetime.now()).total_seconds())))
+            if stop["flag"]:
+                break
+            if datetime.now() > start + timedelta(minutes=5):
+                continue                                   # terlewat (mis. service baru menyala)
+            if label_is_dos(port):
+                log({"event": "netem_skip", "reason": "label_dos"})
+                continue
+            window(dev, esp, kind, value, jitter, minutes, "jadwal")
+        while not stop["flag"] and datetime.now().date() == day:
+            time.sleep(30)
+    clear(dev, quiet=True)
+
+
+def main():
+    if os.geteuid() != 0:
+        print("Jalankan dengan sudo.", file=sys.stderr)
+        return 1
+    e = env()
+    dev, esp, port = e.get("GARDA_LAN_IF", "wlan0"), e.get("GARDA_ESP32_IP"), e.get("GARDA_PORT", "5000")
+    ap = argparse.ArgumentParser(description="GARDA-IoT netem")
+    ap.add_argument("cmd", choices=["apply", "clear", "status", "schedule"])
+    ap.add_argument("--delay", type=int)
+    ap.add_argument("--jitter", type=int, default=0)
+    ap.add_argument("--loss", type=float)
+    ap.add_argument("--minutes", type=float, default=0, help="apply: lepas otomatis setelah N menit")
+    a = ap.parse_args()
+    if a.cmd == "status":
+        print(sh("tc", "qdisc", "show", "dev", dev).stdout.strip())
+        return 0
+    if a.cmd == "clear":
+        clear(dev)
+        log({"event": "netem_off", "tag": "manual"})
+        return 0
+    if not esp:
+        print("GARDA_ESP32_IP belum diatur", file=sys.stderr)
+        return 1
+    if a.cmd == "schedule":
+        schedule(dev, esp, port)
+        return 0
+    if (a.delay is None) == (a.loss is None):
+        print("Pilih salah satu: --delay MS atau --loss PERSEN", file=sys.stderr)
+        return 2
+    kind, value = ("delay", a.delay) if a.delay is not None else ("loss", a.loss)
+    if a.minutes > 0:
+        window(dev, esp, kind, value, a.jitter, a.minutes, "manual")
+    else:
+        apply(dev, esp, kind, value, a.jitter)
+        log({"event": "netem_on", "tag": "manual", "kind": kind, "value": value, "jitter": a.jitter})
+        print(f"[OK] netem {kind} {value} aktif sampai 'garda-netem clear'")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,5 +1,21 @@
 /************************************************************
-  ESP32 IDS v6.0 (v5 + NETWORK QUALITY MONITORING)
+  ESP32 IDS v7.0 (v6 + DATASET v2: TANPA ANGKA ACAK)
+  Perubahan dari v6.0 (semua nilai kini hasil ukur, tidak ada angka acak):
+  [FIX] Jeda kirim tetap SEND_PERIOD_MS (dulu random 300-1000 ms yang
+        langsung menjadi fitur interval_ms). interval_ms kini selisih waktu
+        nyata antar-sampel, jadi naik hanya bila ESP32 benar-benar tertahan.
+  [FIX] packet_rate tanpa "background_noise" acak 0,1-3,5. Nilainya murni
+        jumlah GET /ping yang dilayani per detik.
+  [NEW] WiFi tanpa mode hemat daya (modem sleep menambah RTT hingga
+        ~100+ ms secara periodik, bukan karena jaringan).
+  [NEW] probe_ok = jumlah probe /health yang berhasil (0-3). Bila semua
+        gagal, rtt_ms = PROBE_TIMEOUT_MS (batas ukur), bukan 9999.
+  [NEW] seq (nomor urut per boot) + boot (id acak per boot dari RNG
+        perangkat keras) + HMAC-SHA256 di header X-GARDA-Signature.
+        Pi menolak tanda tangan salah dan replay (fitur 4).
+  [NEW] fw = versi firmware di setiap sampel.
+
+  Riwayat v6.0 (v5 + NETWORK QUALITY MONITORING)
   Tambahan dari v5.0:
   [NEW] Rolling window 100 request untuk:
     - http_success_rate  : % request berhasil
@@ -19,6 +35,8 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <DHT.h>
+#include "mbedtls/md.h"
+#include "esp_random.h"
 
 // Kredensial Wi-Fi dan alamat jaringan disimpan di config.h (tidak ikut di-commit).
 // Salin config.example.h menjadi config.h, lalu isi nilainya.
@@ -42,6 +60,8 @@ const char* DEVICE_ID  = GARDA_DEVICE_ID;
 WebServer espServer(80);
 
 // === KONFIGURASI PENGUKURAN ===
+#define FW_VERSION        "7.0"
+#define SEND_PERIOD_MS    500     // satu sampel tiap 500 ms (tetap, tanpa acak)
 #define PROBE_COUNT       3
 #define PROBE_DELAY_MS    25
 #define PROBE_TIMEOUT_MS  1500
@@ -51,8 +71,10 @@ WebServer espServer(80);
 volatile unsigned long pingCount = 0;
 
 // === STATE GLOBAL ===
-unsigned long lastSendTime = 0;
-unsigned long nextDelay    = 500;
+unsigned long lastSendTime = 0;    // awal sampel sebelumnya (untuk interval_ms)
+unsigned long nextSendAt   = 0;    // jadwal sampel berikutnya (laju tetap)
+uint32_t      seqNo        = 0;    // nomor urut sampel sejak boot
+char          bootId[9]    = "00000000";
 
 // === RESOURCE MONITORING ===
 volatile unsigned long idleCountBaseline = 0;
@@ -70,8 +92,31 @@ float lastKelembaban  = 0.0f;
 struct NetworkState {
   unsigned long rtt_ms;
   unsigned long jitter_ms;
-  bool          valid;
+  int           probe_ok;   // jumlah probe yang berhasil (0..PROBE_COUNT)
+  bool          valid;      // minimal 2 probe berhasil (jitter terukur)
 };
+
+// =============================================================
+// [v7] HMAC-SHA256 payload (kunci dari config.h, sama dengan Pi)
+// =============================================================
+String hmacHex(const String& msg) {
+  unsigned char out[32];
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  mbedtls_md_setup(&ctx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1);
+  mbedtls_md_hmac_starts(&ctx, (const unsigned char*)GARDA_HMAC_KEY, strlen(GARDA_HMAC_KEY));
+  mbedtls_md_hmac_update(&ctx, (const unsigned char*)msg.c_str(), msg.length());
+  mbedtls_md_hmac_finish(&ctx, out);
+  mbedtls_md_free(&ctx);
+  static const char HEXD[] = "0123456789abcdef";
+  char hex[65];
+  for (int i = 0; i < 32; i++) {
+    hex[i * 2]     = HEXD[out[i] >> 4];
+    hex[i * 2 + 1] = HEXD[out[i] & 0x0F];
+  }
+  hex[64] = 0;
+  return String(hex);
+}
 
 // =============================================================
 // [TAMBAHAN v6] ROLLING WINDOW NETWORK QUALITY
@@ -146,13 +191,14 @@ NetworkState measureNetworkState() {
     }
   }
 
-  NetworkState result = {0, 0, false};
-  if (validCount < 2) return result;
+  NetworkState result = {PROBE_TIMEOUT_MS, 0, validCount, false};
+  if (validCount == 0) return result;   // semua gagal: RTT >= batas ukur
 
   // rtt_ms = rata-rata RTT dari probe yang valid
   unsigned long sumRTT = 0;
   for (int i = 0; i < validCount; i++) sumRTT += probes[i];
   result.rtt_ms = sumRTT / validCount;
+  if (validCount < 2) return result;    // jitter butuh minimal 2 probe
 
   // jitter_ms = rata-rata variasi RTT antar probe berurutan
   unsigned long totalVariation = 0;
@@ -168,14 +214,18 @@ NetworkState measureNetworkState() {
 }
 
 // === postToFlask() ===
+// Percobaan ulang mengirim payload + tanda tangan yang SAMA (seq sama), jadi
+// Pi menganggapnya duplikat bila percobaan pertama sebenarnya sudah diterima.
 bool postToFlask(const String& payload, bool &isTimeout) {
   isTimeout = false;
+  const String sig = hmacHex(payload);
 
   // Percobaan pertama
   {
     HTTPClient http;
     http.begin(FLASK_URL);
     http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-GARDA-Signature", sig);
     http.setTimeout(POST_TIMEOUT_MS);
     unsigned long t0   = millis();
     int           code = http.POST(payload);
@@ -191,6 +241,7 @@ bool postToFlask(const String& payload, bool &isTimeout) {
     HTTPClient http;
     http.begin(FLASK_URL);
     http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-GARDA-Signature", sig);
     http.setTimeout(POST_TIMEOUT_MS);
     unsigned long t0   = millis();
     int           code = http.POST(payload);
@@ -221,22 +272,20 @@ void kirimKeFlask() {
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("[WiFi] Putus, skip siklus ini.");
     pingCount = 0;
-    nextDelay = random(300, 800);
     return;
   }
 
   NetworkState ns    = measureNetworkState();
-  unsigned long rtt_ms     = ns.valid ? ns.rtt_ms     : 9999;
-  unsigned long jitter_ms  = ns.valid ? ns.jitter_ms  : 0;
+  unsigned long rtt_ms     = ns.rtt_ms;     // PROBE_TIMEOUT_MS bila semua probe gagal
+  unsigned long jitter_ms  = ns.jitter_ms;  // 0 bila < 2 probe berhasil (lihat probe_ok)
 
-  // Hitung packet rate
+  // Hitung packet rate: GET /ping yang dilayani per detik (tanpa angka acak)
   float packet_rate = 0.0f;
   if (interval_ms > 0) {
     packet_rate = ((float)pingCount / interval_ms) * 1000.0f;
-    float background_noise = random(1, 36) / 10.0f;
-    packet_rate += background_noise;
   }
   pingCount = 0;
+  seqNo++;
 
   // Resource monitoring
   uint32_t freeHeap  = ESP.getFreeHeap();
@@ -257,15 +306,19 @@ void kirimKeFlask() {
   calcNetQuality(nq_success, nq_loss, nq_timeout, nq_health);
 
   // JSON payload
-  StaticJsonDocument<640> doc;
+  JsonDocument doc;
   doc["device_id"]   = DEVICE_ID;
+  doc["fw"]          = FW_VERSION;
+  doc["boot"]        = bootId;
+  doc["seq"]         = seqNo;
   doc["suhu"]        = lastSuhu;
   doc["kelembaban"]  = lastKelembaban;
   doc["timestamp"]   = now;
   doc["interval_ms"] = interval_ms;
   doc["rtt_ms"]      = rtt_ms;      // Round-Trip Time (ms)
   doc["jitter_ms"]   = jitter_ms;
-  doc["packet_rate"] = packet_rate;
+  doc["probe_ok"]    = ns.probe_ok;
+  doc["packet_rate"] = round(packet_rate * 100.0f) / 100.0f;
   doc["free_heap"]   = freeHeap;
   doc["heap_usage"]  = round(heapUsagePct * 10.0f) / 10.0f;
   doc["cpu_load"]    = round(cpuLoadPct   * 10.0f) / 10.0f;
@@ -287,19 +340,17 @@ void kirimKeFlask() {
   // Log Serial
   if (postOK) {
     Serial.printf(
-      "[OK] interval: %lu ms | rtt: %lu ms | jitter: %lu ms | pps: %.1f | heap: %.1f%% | cpu: %.1f%% | succ: %.1f%% | health: %.1f%%\n",
-      interval_ms, rtt_ms, jitter_ms, packet_rate, heapUsagePct, cpuLoadPct,
+      "[OK] #%lu interval: %lu ms | rtt: %lu ms (%d/3) | jitter: %lu ms | pps: %.1f | heap: %.1f%% | cpu: %.1f%% | succ: %.1f%% | health: %.1f%%\n",
+      (unsigned long)seqNo, interval_ms, rtt_ms, ns.probe_ok, jitter_ms, packet_rate, heapUsagePct, cpuLoadPct,
       nq_success, nq_health
     );
   } else {
     Serial.printf(
-      "[FAIL] interval: %lu ms | rtt: %lu ms | pps: %.1f | heap: %.1f%% | succ: %.1f%% | health: %.1f%%\n",
-      interval_ms, rtt_ms, packet_rate, heapUsagePct,
+      "[FAIL] #%lu interval: %lu ms | rtt: %lu ms | pps: %.1f | heap: %.1f%% | succ: %.1f%% | health: %.1f%%\n",
+      (unsigned long)seqNo, interval_ms, rtt_ms, packet_rate, heapUsagePct,
       nq_success, nq_health
     );
   }
-
-  nextDelay = random(300, 1001);
 }
 
 // === SETUP ===
@@ -309,18 +360,23 @@ void setup() {
   Serial.begin(115200);
   delay(500);
 
-  randomSeed(analogRead(0));
   dht.begin();
 
+  // Id boot dari RNG perangkat keras: Pi memakai (boot, seq) untuk menolak replay.
+  snprintf(bootId, sizeof(bootId), "%08lx", (unsigned long)esp_random());
+
   Serial.println("\n====================================");
-  Serial.println("  ESP32 IDS v6.0 (NETWORK QUALITY)");
+  Serial.println("  ESP32 IDS v" FW_VERSION " (DATASET v2, TANPA ACAK)");
   Serial.println("====================================");
+  Serial.printf("Boot id: %s | periode: %d ms\n", bootId, SEND_PERIOD_MS);
   Serial.printf("Flask  : %s\n", FLASK_URL);
   Serial.printf("Health : %s\n", HEALTH_URL);
   Serial.println("------------------------------------");
 
   Serial.printf("WiFi   : Connecting to %s ...\n", ssid);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);          // tanpa modem sleep: RTT tidak melonjak berkala
+  WiFi.setAutoReconnect(true);
   WiFi.begin(ssid, pass);
 
   IPAddress local_IP(ESP32_STATIC_IP);
@@ -360,7 +416,7 @@ void setup() {
   if (isnan(lastKelembaban)) lastKelembaban = 0.0f;
 
   lastSendTime = 0;
-  nextDelay    = random(300, 1001);
+  nextSendAt   = millis() + SEND_PERIOD_MS;
 
   // Init ring buffer network quality
   memset(netResults, 1, sizeof(netResults));
@@ -399,7 +455,12 @@ void loop() {
     idleWindowStart  = nowMs;
   }
 
-  if (nowMs - lastSendTime >= nextDelay) {
+  // Laju tetap: jadwal maju SEND_PERIOD_MS per sampel. Bila tertinggal lebih
+  // dari satu periode (ESP32 tertahan, mis. saat diserang), jadwal disetel
+  // ulang dari sekarang supaya tidak mengirim beruntun untuk "mengejar".
+  if ((long)(nowMs - nextSendAt) >= 0) {
+    nextSendAt += SEND_PERIOD_MS;
+    if ((long)(nowMs - nextSendAt) >= 0) nextSendAt = nowMs + SEND_PERIOD_MS;
     kirimKeFlask();
   }
 }

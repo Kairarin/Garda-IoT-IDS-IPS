@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""GARDA-IoT · cek mutu data yang baru direkam (dataset v2). Hanya membaca.
+
+  garda-cek-data            30 menit terakhir
+  garda-cek-data 5          5 menit terakhir
+Keluar 0 bila semua cek lolos, 1 bila ada yang perlu dilihat.
+"""
+import csv
+import json
+import os
+import statistics as st
+import sys
+import time
+import urllib.request
+
+ENV = os.environ.get("GARDA_ENV_FILE", "/etc/garda-iot/garda.env")
+LIVE = os.environ.get("GARDA_LIVE_DIR", "/home/zidan/ids_server")
+FW, PERIOD_MS = "7.0", 500
+
+
+def env(key, default):
+    try:
+        for line in open(ENV, encoding="utf-8"):
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1].strip() or default
+    except OSError:
+        pass
+    return default
+
+
+def tail_rows(path, since):
+    """Baris CSV dengan timestamp_unix >= since (dibaca mundur dari akhir file)."""
+    with open(path, encoding="utf-8", newline="") as f:
+        header = next(csv.reader(f))
+    with open(path, "rb") as f:
+        size = f.seek(0, 2)
+        chunk = 1 << 20
+        while True:
+            start = max(0, size - chunk)
+            f.seek(start)
+            lines = f.read().decode("utf-8", "replace").splitlines()[1:]
+            rows = [dict(zip(header, r)) for r in csv.reader(lines) if len(r) == len(header)]
+            if start == 0 or (rows and float(rows[0]["timestamp_unix"]) < since):
+                return [r for r in rows if float(r["timestamp_unix"]) >= since]
+            chunk *= 4
+
+
+def num(rows, key):
+    return [float(r[key]) for r in rows if r.get(key) not in (None, "")]
+
+
+def main(argv):
+    minutes = float(argv[1]) if len(argv) > 1 else 30.0
+    path = os.path.join(LIVE, env("GARDA_CSV_FILE", "dataset_v2_realtime_log.csv"))
+    now = time.time()
+    if not os.path.exists(path):
+        print(f"[!!] {path} belum ada: belum ada sampel yang diterima")
+        return 1
+    rows = tail_rows(path, now - minutes * 60)
+    bad = 0
+
+    def cek(ok, text):
+        nonlocal bad
+        bad += 0 if ok else 1
+        print(("  [OK] " if ok else "  [!!] ") + text)
+
+    print(f"{os.path.basename(path)} · {minutes:g} menit terakhir · {len(rows)} sampel")
+    if not rows:
+        cek(False, "tidak ada sampel baru (ESP32 belum tersambung, atau telemetri ditolak)")
+    else:
+        t = num(rows, "timestamp_unix")
+        cek(now - t[-1] < 10, f"sampel terakhir {now - t[-1]:.0f} detik lalu")
+        cek(t[0] - (now - minutes * 60) < 60, f"data menutup {(t[-1] - t[0]) / 60:.1f} menit")
+        fw = sorted({r.get("fw_version") or "lama" for r in rows})
+        cek(fw == [FW], f"firmware: {', '.join(fw)} (harus {FW})")
+        cek(all(r.get("sig_ok") == "True" for r in rows), "tanda tangan HMAC sah di semua sampel")
+        cek(sum(r.get("gw_ok") == "True" for r in rows) >= 0.99 * len(rows), "counter gerbang terbaca")
+        lost = sum(num(rows, "seq_gap"))
+        pct = 100 * lost / (lost + len(rows))
+        cek(pct <= 1, f"sampel hilang {lost:.0f} ({pct:.2f}%, batas 1%)")
+        boots = len({r.get("boot_id") for r in rows if r.get("boot_id")})
+        cek(boots <= 1, f"ESP32 menyala ulang {max(0, boots - 1)} kali")
+
+        def ring(key, unit):
+            v = sorted(num(rows, key))
+            p95 = v[min(len(v) - 1, int(0.95 * len(v)))]
+            return st.median(v), p95, f"median {st.median(v):.1f}, p95 {p95:.1f}, maks {v[-1]:.1f} {unit}"
+        med, _, txt = ring("interval_ms", "ms")
+        cek(abs(med - PERIOD_MS) <= 25, f"interval: {txt} (harus sekitar {PERIOD_MS})")
+        med, _, txt = ring("rtt_ms", "ms")
+        cek(med <= 50, f"RTT: {txt}")
+        print("  [..] jitter: " + ring("jitter_ms", "ms")[2])
+        print("  [..] packet_rate: " + ring("packet_rate", "pps")[2])
+        part = sum(v < 3 for v in num(rows, "probe_ok"))
+        cek(part <= 0.02 * len(rows), f"sampel dengan probe gagal: {part} ({100 * part / len(rows):.2f}%, batas 2%)")
+        cek({r["label_aktual"] for r in rows} == {"normal"}, "semua label normal")
+        dos = sum(r["final_status"] not in ("NORMAL",) for r in rows)
+        print(f"  [..] status selain NORMAL: {dos} sampel (model lama, belum dilatih ulang)")
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:5000/status", timeout=5) as r:
+            s = json.load(r)
+        a = s.get("telemetry_auth", {})
+        c = a.get("sequence", {}).get("counts", {})
+        print(f"  [..] sejak server menyala: diterima {a.get('accepted')}, tanda tangan salah {a.get('bad_signature')}, "
+              f"replay {c.get('replay')}, duplikat {c.get('duplicate')} · sesi: {s.get('session') or '-'}")
+    except Exception as e:
+        cek(False, f"server tidak menjawab: {e}")
+    print("  => " + ("semua cek lolos" if not bad else f"{bad} hal perlu dilihat"))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,16 @@
+# GARDA-IoT · jadwal gangguan jaringan terkendali (delay/loss Pi -> ESP32)
+# untuk data NORMAL dataset v2: 4 jendela/hari, 20-40 menit, dicatat di
+# /var/log/garda-iot/sessions.jsonl. Berhenti -> qdisc dilepas.
+[Unit]
+Description=GARDA-IoT jadwal netem (data normal, jaringan lambat)
+After=garda-net.service garda-ids.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/garda-netem schedule
+ExecStopPost=-/usr/sbin/tc qdisc del dev wlan0 root
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

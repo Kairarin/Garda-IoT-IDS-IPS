@@ -1,0 +1,281 @@
+{
+  "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+  "autosize": {
+    "type": "fit",
+    "contains": "padding"
+  },
+  "padding": {
+    "left": 4,
+    "right": 10,
+    "top": 8,
+    "bottom": 4
+  },
+  "config": {
+    "background": "#070b16",
+    "view": {
+      "stroke": null
+    },
+    "font": "JetBrains Mono, Consolas, Menlo, monospace",
+    "axis": {
+      "domainColor": "#16213a",
+      "gridColor": "#16213a",
+      "tickColor": "#16213a",
+      "labelColor": "#8fa3c7",
+      "labelFont": "JetBrains Mono, Consolas, Menlo, monospace",
+      "labelFontSize": 10,
+      "titleColor": "#8fa3c7",
+      "titleFont": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "legend": {
+      "labelColor": "#8fa3c7",
+      "titleColor": "#8fa3c7",
+      "labelFont": "JetBrains Mono, Consolas, Menlo, monospace",
+      "titleFont": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "title": {
+      "color": "#e6f1ff",
+      "font": "JetBrains Mono, Consolas, Menlo, monospace",
+      "fontSize": 12,
+      "anchor": "start"
+    },
+    "text": {
+      "font": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "kibana": {
+      "hideWarnings": true
+    }
+  },
+  "title": {
+    "text": "PACKET RATE",
+    "subtitle": "pps ke ESP32",
+    "subtitleColor": "#475569",
+    "subtitleFont": "JetBrains Mono, Consolas, Menlo, monospace",
+    "subtitleFontSize": 10
+  },
+  "data": {
+    "url": {
+      "index": "wazuh-alerts-*",
+      "body": {
+        "size": 3000,
+        "query": {
+          "bool": {
+            "must": [
+              {
+                "term": {
+                  "rule.id": "100151"
+                }
+              },
+              {
+                "range": {
+                  "timestamp": {
+                    "%timefilter%": true
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "sort": [
+          {
+            "timestamp": {
+              "order": "asc"
+            }
+          }
+        ],
+        "_source": [
+          "timestamp",
+          "data.interval_ms",
+          "data.rtt_ms",
+          "data.jitter_ms",
+          "data.packet_rate_pps",
+          "data.final_state",
+          "data.src_ip"
+        ]
+      }
+    },
+    "format": {
+      "property": "hits.hits"
+    }
+  },
+  "transform": [
+    {
+      "calculate": "toDate(datum._source.timestamp)",
+      "as": "t"
+    },
+    {
+      "calculate": "toNumber(datum._source.data.packet_rate_pps)",
+      "as": "v"
+    },
+    {
+      "calculate": "datum._source.data.final_state || 'UNKNOWN'",
+      "as": "state"
+    },
+    {
+      "calculate": "datum._source.data.src_ip",
+      "as": "src"
+    },
+    {
+      "filter": "isValid(datum.v) && isFinite(datum.v)"
+    }
+  ],
+  "encoding": {
+    "x": {
+      "field": "t",
+      "type": "temporal",
+      "title": null,
+      "axis": {
+        "format": "%H:%M",
+        "grid": false,
+        "tickCount": 5,
+        "labelOverlap": true
+      }
+    },
+    "y": {
+      "field": "v",
+      "type": "quantitative",
+      "title": null,
+      "axis": {
+        "tickCount": 4,
+        "grid": true
+      },
+      "scale": {
+        "zero": true
+      }
+    }
+  },
+  "layer": [
+    {
+      "mark": {
+        "type": "area",
+        "interpolate": "monotone",
+        "line": false,
+        "opacity": 0.9,
+        "color": {
+          "gradient": "linear",
+          "x1": 1,
+          "y1": 1,
+          "x2": 1,
+          "y2": 0,
+          "stops": [
+            {
+              "offset": 0,
+              "color": "#070b16"
+            },
+            {
+              "offset": 1,
+              "color": "#34d39955"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "mark": {
+        "type": "line",
+        "interpolate": "monotone",
+        "strokeWidth": 1.6,
+        "color": "#34d399"
+      }
+    },
+    {
+      "transform": [
+        {
+          "filter": {
+            "field": "state",
+            "oneOf": [
+              "CONFIRMED DOS ATTACK",
+              "DOS ATTACK IN PROGRESS",
+              "UNDER MONITORING"
+            ]
+          }
+        }
+      ],
+      "mark": {
+        "type": "circle",
+        "size": 26,
+        "opacity": 0.95
+      },
+      "encoding": {
+        "color": {
+          "field": "state",
+          "type": "nominal",
+          "legend": null,
+          "scale": {
+            "domain": [
+              "NORMAL",
+              "SUSPICIOUS",
+              "UNDER MONITORING",
+              "CONFIRMED DOS ATTACK",
+              "DOS ATTACK IN PROGRESS",
+              "RECOVERY MONITORING",
+              "ML NOT READY"
+            ],
+            "range": [
+              "#2dd4bf",
+              "#facc15",
+              "#fb923c",
+              "#ff3b5c",
+              "#e11d48",
+              "#60a5fa",
+              "#64748b"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "mark": {
+        "type": "rule",
+        "color": "#334155",
+        "strokeDash": [
+          3,
+          3
+        ]
+      },
+      "params": [
+        {
+          "name": "hover",
+          "select": {
+            "type": "point",
+            "on": "mouseover",
+            "nearest": true,
+            "clear": "mouseout",
+            "encodings": [
+              "x"
+            ]
+          }
+        }
+      ],
+      "encoding": {
+        "opacity": {
+          "condition": {
+            "param": "hover",
+            "empty": false,
+            "value": 1
+          },
+          "value": 0
+        },
+        "tooltip": [
+          {
+            "field": "t",
+            "type": "temporal",
+            "format": "%H:%M:%S",
+            "title": "Waktu"
+          },
+          {
+            "field": "v",
+            "title": "PACKET RATE"
+          },
+          {
+            "field": "state",
+            "title": "State"
+          },
+          {
+            "field": "src",
+            "title": "Source IP"
+          }
+        ]
+      }
+    }
+  ]
+}

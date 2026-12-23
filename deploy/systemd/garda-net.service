@@ -1,0 +1,20 @@
+# GARDA-IoT · menyiapkan namespace penguji + nftables IPS setiap boot
+# (temuan L9: setelah reboot nft kosong, namespace hilang, ip_forward 0).
+[Unit]
+Description=GARDA-IoT test network (ids-attacker/ids-benign namespaces + nftables IPS + gateway counters)
+After=network-online.target
+Wants=network-online.target
+Before=garda-ids.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+Environment=GARDA_ENV_FILE=/etc/garda-iot/garda.env
+ExecStart=/opt/garda-iot/deploy/scripts/setup_namespace.sh
+ExecStart=/opt/garda-iot/deploy/scripts/setup_nftables.sh
+# Dataset v2: counter gerbang (hanya menghitung) + namespace klien sah
+ExecStart=/opt/garda-iot/deploy/scripts/setup_gateway.sh
+ExecStart=/opt/garda-iot/deploy/scripts/setup_benign_ns.sh
+
+[Install]
+WantedBy=multi-user.target

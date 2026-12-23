@@ -1,0 +1,17 @@
+# GARDA-IoT · klien rumah (lalu lintas sah ke ESP32) untuk dataset v2.
+# Berjalan di namespace ids-benign (dibuat garda-net) sebagai user biasa.
+[Unit]
+Description=GARDA-IoT klien rumah (lalu lintas sah)
+After=garda-net.service
+Requires=garda-net.service
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/garda-iot/garda.env
+ExecStart=/usr/bin/ip netns exec ids-benign /usr/sbin/runuser -u zidan -- /usr/bin/python3 /opt/garda-iot/garda_benign_client.py --log /var/log/garda-iot/benign.jsonl
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

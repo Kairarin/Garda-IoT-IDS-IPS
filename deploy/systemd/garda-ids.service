@@ -1,16 +1,20 @@
-# GARDA-IoT edge server sebagai layanan systemd (opsional).
-# Ganti <user> sesuai user di Raspberry Pi, lalu salin ke /etc/systemd/system/.
+# GARDA-IoT edge server (diisi otomatis oleh deploy/install_pi.sh).
+# Tampilan terminal: jalankan "garda-monitor".
 [Unit]
 Description=GARDA-IoT Edge IDS/IPS Server
-After=network-online.target
-Wants=network-online.target
+After=network-online.target garda-net.service
+Wants=network-online.target garda-net.service
 
 [Service]
-User=<user>
-WorkingDirectory=/home/<user>/garda-iot/edge-server
-EnvironmentFile=/etc/garda-iot/garda.env
-ExecStart=/home/<user>/garda-iot/edge-server/venv/bin/python -u server.py
+User=__USER__
+Group=__USER__
+WorkingDirectory=__LIVE_DIR__
+Environment=GARDA_ENV_FILE=/etc/garda-iot/garda.env
+Environment=PYTHONUNBUFFERED=1
+Environment=COLUMNS=130
+ExecStart=__PYTHON__ -u server.py
 Restart=on-failure
+RestartSec=3
 
 [Install]
 WantedBy=multi-user.target

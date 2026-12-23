@@ -1,0 +1,282 @@
+{
+  "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+  "autosize": {
+    "type": "fit",
+    "contains": "padding"
+  },
+  "padding": {
+    "left": 4,
+    "right": 12,
+    "top": 8,
+    "bottom": 4
+  },
+  "config": {
+    "background": "#070b16",
+    "view": {
+      "stroke": null
+    },
+    "font": "JetBrains Mono, Consolas, Menlo, monospace",
+    "axis": {
+      "domainColor": "#16213a",
+      "gridColor": "#16213a",
+      "tickColor": "#16213a",
+      "labelColor": "#8fa3c7",
+      "labelFont": "JetBrains Mono, Consolas, Menlo, monospace",
+      "labelFontSize": 10,
+      "titleColor": "#8fa3c7",
+      "titleFont": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "legend": {
+      "labelColor": "#8fa3c7",
+      "titleColor": "#8fa3c7",
+      "labelFont": "JetBrains Mono, Consolas, Menlo, monospace",
+      "titleFont": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "title": {
+      "color": "#e6f1ff",
+      "font": "JetBrains Mono, Consolas, Menlo, monospace",
+      "fontSize": 12,
+      "anchor": "start"
+    },
+    "text": {
+      "font": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "kibana": {
+      "hideWarnings": true
+    }
+  },
+  "title": {
+    "text": "TIMELINE INSIDEN",
+    "subtitle": "setiap titik = satu event keamanan",
+    "subtitleColor": "#475569",
+    "subtitleFont": "JetBrains Mono, Consolas, Menlo, monospace",
+    "subtitleFontSize": 10
+  },
+  "data": {
+    "url": {
+      "index": "wazuh-alerts-*",
+      "body": {
+        "size": 500,
+        "query": {
+          "bool": {
+            "must": [
+              {
+                "term": {
+                  "rule.groups": "garda_iot"
+                }
+              },
+              {
+                "terms": {
+                  "data.event_name": [
+                    "DOS_CONFIRMED",
+                    "AUTO_BLOCK",
+                    "BLOCK_EXTENDED",
+                    "BLOCK_EXPIRED",
+                    "IGNORE_APPLIED",
+                    "EXPIRED_NO_ACTION",
+                    "TELEGRAM_ALERT_SENT",
+                    "TELEGRAM_ALERT_FAILED",
+                    "AUTO_BLOCK_FAILED",
+                    "RECOVERY_COMPLETE"
+                  ]
+                }
+              },
+              {
+                "range": {
+                  "timestamp": {
+                    "%timefilter%": true
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "sort": [
+          {
+            "timestamp": {
+              "order": "asc"
+            }
+          }
+        ],
+        "_source": [
+          "timestamp",
+          "data.event_name",
+          "data.case_id",
+          "data.src_ip",
+          "rule.id"
+        ]
+      }
+    },
+    "format": {
+      "property": "hits.hits"
+    }
+  },
+  "transform": [
+    {
+      "calculate": "toDate(datum._source.timestamp)",
+      "as": "t"
+    },
+    {
+      "calculate": "datum._source.data.event_name",
+      "as": "ev"
+    },
+    {
+      "calculate": "datum._source.data.case_id",
+      "as": "case"
+    },
+    {
+      "calculate": "datum._source.data.src_ip",
+      "as": "src"
+    }
+  ],
+  "encoding": {
+    "x": {
+      "field": "t",
+      "type": "temporal",
+      "title": null,
+      "axis": {
+        "format": "%H:%M:%S",
+        "grid": true,
+        "tickCount": 6,
+        "labelOverlap": true
+      }
+    },
+    "y": {
+      "field": "ev",
+      "type": "nominal",
+      "title": null,
+      "sort": [
+        "DOS_CONFIRMED",
+        "AUTO_BLOCK",
+        "BLOCK_EXTENDED",
+        "BLOCK_EXPIRED",
+        "IGNORE_APPLIED",
+        "EXPIRED_NO_ACTION",
+        "TELEGRAM_ALERT_SENT",
+        "TELEGRAM_ALERT_FAILED",
+        "AUTO_BLOCK_FAILED",
+        "RECOVERY_COMPLETE"
+      ],
+      "scale": {
+        "domain": [
+          "DOS_CONFIRMED",
+          "AUTO_BLOCK",
+          "BLOCK_EXTENDED",
+          "BLOCK_EXPIRED",
+          "IGNORE_APPLIED",
+          "EXPIRED_NO_ACTION",
+          "TELEGRAM_ALERT_SENT",
+          "TELEGRAM_ALERT_FAILED",
+          "AUTO_BLOCK_FAILED",
+          "RECOVERY_COMPLETE"
+        ]
+      },
+      "axis": {
+        "grid": true,
+        "labelLimit": 220
+      }
+    }
+  },
+  "layer": [
+    {
+      "mark": {
+        "type": "circle",
+        "size": 160,
+        "opacity": 0.18
+      },
+      "encoding": {
+        "color": {
+          "field": "ev",
+          "type": "nominal",
+          "legend": null,
+          "scale": {
+            "domain": [
+              "DOS_CONFIRMED",
+              "AUTO_BLOCK",
+              "BLOCK_EXTENDED",
+              "BLOCK_EXPIRED",
+              "IGNORE_APPLIED",
+              "EXPIRED_NO_ACTION",
+              "TELEGRAM_ALERT_SENT",
+              "TELEGRAM_ALERT_FAILED",
+              "AUTO_BLOCK_FAILED",
+              "RECOVERY_COMPLETE"
+            ],
+            "range": [
+              "#ff3b5c",
+              "#e11d48",
+              "#fb923c",
+              "#64748b",
+              "#facc15",
+              "#eab308",
+              "#2dd4bf",
+              "#f43f5e",
+              "#9f1239",
+              "#60a5fa"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "mark": {
+        "type": "circle",
+        "size": 40,
+        "opacity": 1
+      },
+      "encoding": {
+        "color": {
+          "field": "ev",
+          "type": "nominal",
+          "legend": null,
+          "scale": {
+            "domain": [
+              "DOS_CONFIRMED",
+              "AUTO_BLOCK",
+              "BLOCK_EXTENDED",
+              "BLOCK_EXPIRED",
+              "IGNORE_APPLIED",
+              "EXPIRED_NO_ACTION",
+              "TELEGRAM_ALERT_SENT",
+              "TELEGRAM_ALERT_FAILED",
+              "AUTO_BLOCK_FAILED",
+              "RECOVERY_COMPLETE"
+            ],
+            "range": [
+              "#ff3b5c",
+              "#e11d48",
+              "#fb923c",
+              "#64748b",
+              "#facc15",
+              "#eab308",
+              "#2dd4bf",
+              "#f43f5e",
+              "#9f1239",
+              "#60a5fa"
+            ]
+          }
+        },
+        "tooltip": [
+          {
+            "field": "t",
+            "type": "temporal",
+            "format": "%H:%M:%S",
+            "title": "Waktu"
+          },
+          {
+            "field": "ev",
+            "title": "Event"
+          },
+          {
+            "field": "case",
+            "title": "Case"
+          },
+          {
+            "field": "src",
+            "title": "Source IP"
+          }
+        ]
+      }
+    }
+  ]
+}

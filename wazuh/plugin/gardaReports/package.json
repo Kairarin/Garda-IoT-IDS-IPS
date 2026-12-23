@@ -1,0 +1,7 @@
+{
+  "name": "garda-reports",
+  "version": "1.0.0",
+  "private": true,
+  "description": "GARDA-IoT Laporan & Log di dalam Wazuh Dashboard (server-only plugin, meneruskan ke layanan laporan di Raspberry Pi)",
+  "opensearchDashboards": { "version": "__OSD_VERSION__" }
+}

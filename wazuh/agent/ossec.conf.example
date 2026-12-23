@@ -144,4 +144,14 @@
     <log_format>syslog</log_format>
     <location>/var/log/ids_alerts.log</location>
   </localfile>
+  <!-- GARDA-IoT JSON logs (Fase 1). Without these two entries the Wazuh
+       rules 100150/100151/1001xx and the GARDA dashboard receive no data. -->
+  <localfile>
+    <log_format>json</log_format>
+    <location>/var/log/garda-iot/events.jsonl</location>
+  </localfile>
+  <localfile>
+    <log_format>json</log_format>
+    <location>/var/log/garda-iot/telemetry.jsonl</location>
+  </localfile>
 </ossec_config>

@@ -1,0 +1,220 @@
+{
+  "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+  "autosize": {
+    "type": "fit",
+    "contains": "padding"
+  },
+  "padding": {
+    "left": 4,
+    "right": 14,
+    "top": 8,
+    "bottom": 4
+  },
+  "config": {
+    "background": "#070b16",
+    "view": {
+      "stroke": null
+    },
+    "font": "JetBrains Mono, Consolas, Menlo, monospace",
+    "axis": {
+      "domainColor": "#16213a",
+      "gridColor": "#16213a",
+      "tickColor": "#16213a",
+      "labelColor": "#8fa3c7",
+      "labelFont": "JetBrains Mono, Consolas, Menlo, monospace",
+      "labelFontSize": 10,
+      "titleColor": "#8fa3c7",
+      "titleFont": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "legend": {
+      "labelColor": "#8fa3c7",
+      "titleColor": "#8fa3c7",
+      "labelFont": "JetBrains Mono, Consolas, Menlo, monospace",
+      "titleFont": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "title": {
+      "color": "#e6f1ff",
+      "font": "JetBrains Mono, Consolas, Menlo, monospace",
+      "fontSize": 12,
+      "anchor": "start"
+    },
+    "text": {
+      "font": "JetBrains Mono, Consolas, Menlo, monospace"
+    },
+    "kibana": {
+      "hideWarnings": true
+    }
+  },
+  "title": {
+    "text": "JUMLAH EVENT",
+    "subtitle": "dalam rentang waktu dashboard",
+    "subtitleColor": "#475569",
+    "subtitleFont": "JetBrains Mono, Consolas, Menlo, monospace",
+    "subtitleFontSize": 10
+  },
+  "data": {
+    "url": {
+      "index": "wazuh-alerts-*",
+      "body": {
+        "size": 0,
+        "query": {
+          "bool": {
+            "must": [
+              {
+                "term": {
+                  "rule.groups": "garda_iot"
+                }
+              },
+              {
+                "terms": {
+                  "data.event_name": [
+                    "DOS_CONFIRMED",
+                    "AUTO_BLOCK",
+                    "BLOCK_EXTENDED",
+                    "BLOCK_EXPIRED",
+                    "IGNORE_APPLIED",
+                    "EXPIRED_NO_ACTION",
+                    "TELEGRAM_ALERT_SENT",
+                    "TELEGRAM_ALERT_FAILED",
+                    "AUTO_BLOCK_FAILED",
+                    "RECOVERY_COMPLETE"
+                  ]
+                }
+              },
+              {
+                "range": {
+                  "timestamp": {
+                    "%timefilter%": true
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "aggs": {
+          "ev": {
+            "terms": {
+              "field": "data.event_name",
+              "size": 20
+            }
+          }
+        }
+      }
+    },
+    "format": {
+      "property": "aggregations.ev.buckets"
+    }
+  },
+  "encoding": {
+    "y": {
+      "field": "key",
+      "type": "nominal",
+      "sort": [
+        "DOS_CONFIRMED",
+        "AUTO_BLOCK",
+        "BLOCK_EXTENDED",
+        "BLOCK_EXPIRED",
+        "IGNORE_APPLIED",
+        "EXPIRED_NO_ACTION",
+        "TELEGRAM_ALERT_SENT",
+        "TELEGRAM_ALERT_FAILED",
+        "AUTO_BLOCK_FAILED",
+        "RECOVERY_COMPLETE"
+      ],
+      "title": null,
+      "scale": {
+        "domain": [
+          "DOS_CONFIRMED",
+          "AUTO_BLOCK",
+          "BLOCK_EXTENDED",
+          "BLOCK_EXPIRED",
+          "IGNORE_APPLIED",
+          "EXPIRED_NO_ACTION",
+          "TELEGRAM_ALERT_SENT",
+          "TELEGRAM_ALERT_FAILED",
+          "AUTO_BLOCK_FAILED",
+          "RECOVERY_COMPLETE"
+        ],
+        "paddingInner": 0.35
+      },
+      "axis": {
+        "labelLimit": 220
+      }
+    },
+    "x": {
+      "field": "doc_count",
+      "type": "quantitative",
+      "title": null,
+      "stack": null,
+      "scale": {
+        "domain": {
+          "unionWith": [
+            0,
+            1
+          ]
+        },
+        "nice": true
+      },
+      "axis": {
+        "tickCount": 3,
+        "grid": true,
+        "format": "d"
+      }
+    }
+  },
+  "layer": [
+    {
+      "mark": {
+        "type": "bar",
+        "cornerRadiusEnd": 4
+      },
+      "encoding": {
+        "color": {
+          "field": "key",
+          "type": "nominal",
+          "legend": null,
+          "scale": {
+            "domain": [
+              "DOS_CONFIRMED",
+              "AUTO_BLOCK",
+              "BLOCK_EXTENDED",
+              "BLOCK_EXPIRED",
+              "IGNORE_APPLIED",
+              "EXPIRED_NO_ACTION",
+              "TELEGRAM_ALERT_SENT",
+              "TELEGRAM_ALERT_FAILED",
+              "AUTO_BLOCK_FAILED",
+              "RECOVERY_COMPLETE"
+            ],
+            "range": [
+              "#ff3b5c",
+              "#e11d48",
+              "#fb923c",
+              "#64748b",
+              "#facc15",
+              "#eab308",
+              "#2dd4bf",
+              "#f43f5e",
+              "#9f1239",
+              "#60a5fa"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "mark": {
+        "type": "text",
+        "align": "left",
+        "dx": 5,
+        "color": "#e6f1ff",
+        "fontWeight": "bold"
+      },
+      "encoding": {
+        "text": {
+          "field": "doc_count"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# GARDA-IoT · pindah topologi untuk dataset v2 (fitur 6):
+#   eth0 (kabel LAN)  -> router rumah, internet + Tailscale + Wazuh
+#   wlan0             -> access point khusus ESP32 "GARDA-EDGE" (10.77.0.1/24)
+# Semua lalu lintas ke ESP32 lalu melewati Pi (dihitung table garda_gw).
+#
+#   sudo garda-ap check              cek syarat tanpa mengubah apa pun
+#   sudo garda-ap apply              backup + jadwal rollback otomatis + pindah jaringan
+#   sudo garda-ap confirm            batalkan rollback otomatis (setelah akses dicek)
+#   sudo garda-ap rollback [BACKUP]  kembali ke WiFi rumah seperti semula
+#   sudo garda-ap status
+#
+# "apply" menjalankan perpindahan di unit systemd terpisah, jadi SSH yang
+# terputus tidak menghentikannya. Bila tidak di-"confirm" dalam
+# GARDA_AP_ROLLBACK_MIN menit (bawaan 15), rollback berjalan sendiri.
+# Tidak pernah menyentuh nftables.service (hanya table milik GARDA).
+set -euo pipefail
+
+ENV=/etc/garda-iot/garda.env
+PSK_FILE=/etc/garda-iot/ap.psk
+KEY=/etc/garda-iot/telemetry.key          # kunci HMAC aktif (dibaca garda-ids)
+KEY_PENDING=$KEY.pending                  # menunggu "apply" (firmware lama tanpa tanda tangan)
+AP_CON=garda-ap
+LAN_CON=garda-lan
+AP_SSID="${GARDA_AP_SSID:-GARDA-EDGE}"
+AP_CH="${GARDA_AP_CHANNEL:-1}"
+AP_IP=10.77.0.1
+ESP_IP=10.77.0.76
+# Nama profil WiFi rumah di NetworkManager: isi GARDA_HOME_WIFI_CON di garda.env
+# (dibaca dari file karena unit systemd-run tidak mewarisi environment shell).
+HOME_CON="${GARDA_HOME_WIFI_CON:-$(sed -n 's/^GARDA_HOME_WIFI_CON=//p' "$ENV" 2>/dev/null | tail -1 | sed 's/[[:space:]]#.*$//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/')}"
+WIRED_DEFAULT="Wired connection 1"
+LAST=/var/lib/garda-iot/ap-switch-last
+ROLLBACK_MIN="${GARDA_AP_ROLLBACK_MIN:-15}"
+SELF=/usr/local/sbin/garda-ap
+CSV_V2=/home/zidan/ids_server/dataset_v2_realtime_log.csv
+
+say() { printf '%s\n' "$*"; }
+die() { printf '[GAGAL] %s\n' "$*" >&2; exit 1; }
+[ "$(id -u)" -eq 0 ] || die "Jalankan dengan sudo."
+
+home_val() { nmcli -g "$1" con show "$HOME_CON" 2>/dev/null | head -1; }
+
+set_env() {   # set_env KEY VALUE  (ganti baris yang ada atau tambahkan)
+  local k="$1" v="$2"
+  if grep -qE "^${k}=" "$ENV"; then sed -i "s|^${k}=.*|${k}=${v}|" "$ENV"; else printf '%s=%s\n' "$k" "$v" >> "$ENV"; fi
+}
+
+check() {
+  local ok=1
+  say "== Cek syarat garda-ap"
+  if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null || echo 0)" = "1" ]; then say "  [OK] kabel LAN tersambung (eth0 carrier)"; else say "  [!!] eth0 tanpa kabel/carrier"; ok=0; fi
+  [ -s "$PSK_FILE" ] && say "  [OK] password AP ada ($PSK_FILE)" || { say "  [!!] $PSK_FILE belum ada"; ok=0; }
+  if [ -s "$KEY" ] || [ -s "$KEY_PENDING" ]; then say "  [OK] kunci HMAC telemetri ada"; else say "  [!!] kunci HMAC ($KEY_PENDING) belum ada"; ok=0; fi
+  if [ -z "$HOME_CON" ]; then say "  [!!] GARDA_HOME_WIFI_CON (nama profil WiFi rumah) belum diisi di $ENV"; ok=0
+  elif nmcli -t -f NAME con show | grep -qx "$HOME_CON"; then
+    say "  [OK] profil WiFi rumah: $HOME_CON ($(home_val ipv4.addresses), gw $(home_val ipv4.gateway))"
+    [ -n "$(home_val ipv4.addresses)" ] || { say "  [!!] $HOME_CON tidak punya IP statis untuk disalin ke eth0"; ok=0; }
+  else say "  [!!] profil $HOME_CON tidak ditemukan"; ok=0; fi
+  command -v dnsmasq >/dev/null && say "  [OK] dnsmasq (DHCP untuk AP)" || { say "  [!!] dnsmasq tidak ada"; ok=0; }
+  local gw; gw="$(home_val ipv4.gateway)"
+  if ip -4 addr show eth0 | grep -q "inet "; then
+    if ping -I eth0 -c 1 -W 2 "$gw" >/dev/null 2>&1; then say "  [OK] router $gw terjangkau lewat eth0"; else say "  [!!] router $gw tidak menjawab lewat eth0"; ok=0; fi
+  else say "  [..] eth0 belum punya IP (DHCP); router dicek setelah pindah"; fi
+  if curl -s -m 3 "http://127.0.0.1:${GARDA_PORT:-5000}/status" | grep -q '"current_label": *"dos"'; then say "  [!!] serangan uji sedang berjalan (label dos)"; ok=0; fi
+  [ "$ok" = 1 ] && say "  => siap" || say "  => BELUM siap"
+  [ "$ok" = 1 ]
+}
+
+write_ap_profile() {
+  local f=/etc/NetworkManager/system-connections/${AP_CON}.nmconnection psk uuid
+  psk="$(tr -d '\r\n' < "$PSK_FILE")"
+  uuid="$(cat /proc/sys/kernel/random/uuid)"
+  umask 077
+  cat > "$f" <<EOF
+[connection]
+id=${AP_CON}
+uuid=${uuid}
+type=wifi
+interface-name=wlan0
+autoconnect=true
+autoconnect-priority=20
+
+[wifi]
+mode=ap
+ssid=${AP_SSID}
+band=bg
+channel=${AP_CH}
+powersave=2
+
+[wifi-security]
+key-mgmt=wpa-psk
+proto=rsn;
+pairwise=ccmp;
+group=ccmp;
+pmf=1
+psk=${psk}
+
+[ipv4]
+method=manual
+address1=${AP_IP}/24
+
+[ipv6]
+method=disabled
+EOF
+  chmod 600 "$f"
+  nmcli con reload
+}
+
+key_activate() {   # mulai apply: telemetri wajib bertanda tangan (firmware v7)
+  [ -s "$KEY_PENDING" ] || return 0
+  mv -f "$KEY_PENDING" "$KEY"
+  chown root:zidan "$KEY"; chmod 640 "$KEY"
+  say "kunci HMAC telemetri diaktifkan"
+}
+
+key_restore() {    # key_restore BACKUP: firmware lama (tanpa tanda tangan) diterima lagi
+  [ -e "$1/key-was-active" ] && return 0
+  [ -s "$KEY" ] || return 0
+  mv -f "$KEY" "$KEY_PENDING"
+  say "kunci HMAC dikembalikan ke status menunggu"
+}
+
+do_switch() {   # dijalankan di unit systemd garda-ap-switch
+  local B="$1" addr gw dns
+  exec >>"$B/switch.log" 2>&1
+  say "[$(date '+%F %T')] mulai pindah topologi"
+  addr="$(home_val ipv4.addresses)"; gw="$(home_val ipv4.gateway)"; dns="$(home_val ipv4.dns | tr ',' ' ')"
+  nmcli con delete "$LAN_CON" >/dev/null 2>&1 || true
+  nmcli con delete "$AP_CON" >/dev/null 2>&1 || true
+  nmcli con add type ethernet ifname eth0 con-name "$LAN_CON" ipv4.method manual ipv4.addresses "$addr" \
+      ipv4.gateway "$gw" ipv4.dns "${dns:-1.1.1.1 8.8.8.8}" ipv6.method auto connection.autoconnect yes \
+      connection.autoconnect-priority 20 >/dev/null
+  write_ap_profile
+  nmcli con mod "$HOME_CON" connection.autoconnect no
+  nmcli -t -f NAME con show | grep -qx "$WIRED_DEFAULT" && nmcli con mod "$WIRED_DEFAULT" connection.autoconnect no || true
+  nmcli con down "$HOME_CON" || true
+  nmcli con down "$WIRED_DEFAULT" >/dev/null 2>&1 || true
+  for i in 1 2 3; do nmcli con up "$LAN_CON" && break; sleep 3; done
+  for i in 1 2 3; do nmcli con up "$AP_CON" && break; sleep 3; done
+  set_env GARDA_ESP32_IP "$ESP_IP"
+  set_env GARDA_PI_IP "$AP_IP"
+  set_env GARDA_DATA_ALLOWED_IPS "$ESP_IP"
+  set_env GARDA_CSV_FILE "$CSV_V2"
+  set_env GARDA_TELEMETRY_REQUIRE_SEQ 1
+  set_env GARDA_LAN_IF wlan0
+  key_activate
+  systemctl restart garda-net
+  # DHCP hanya untuk HP/laptop di GARDA-EDGE; ESP32 memakai IP statis, jadi gagal di sini tidak fatal.
+  systemctl enable --now garda-dhcp.service || say "[!!] garda-dhcp gagal (ESP32 tidak terpengaruh)"
+  systemctl restart garda-ids garda-reports
+  {
+    echo "waktu: $(date '+%F %T %z')"
+    ip -br addr show eth0; ip -br addr show wlan0
+    nmcli -t -f NAME,DEVICE,STATE con show --active
+    ip route show default
+  } > "$B/after.txt" 2>&1
+  say "[$(date '+%F %T')] selesai; tunggu 'garda-ap confirm' (rollback otomatis ${ROLLBACK_MIN} menit)"
+}
+
+apply() {
+  check || die "syarat belum terpenuhi"
+  local B=/var/backups/garda-ap-$(date +%Y%m%d-%H%M%S)
+  install -d -m 700 "$B"
+  cp -a /etc/NetworkManager/system-connections "$B/nm-system-connections"
+  cp -a "$ENV" "$B/garda.env"
+  if [ -s "$KEY" ]; then : > "$B/key-was-active"; fi
+  nmcli -t -f NAME,UUID,TYPE,AUTOCONNECT,DEVICE con show > "$B/nm-before.txt"
+  ip -br addr > "$B/ip-before.txt"
+  printf '#!/bin/sh\nexec %s rollback %s\n' "$SELF" "$B" > "$B/rollback.sh"; chmod 700 "$B/rollback.sh"
+  echo "$B" > "$LAST"
+  systemctl stop garda-ap-autorollback.timer >/dev/null 2>&1 || true
+  systemctl reset-failed garda-ap-autorollback.service >/dev/null 2>&1 || true
+  systemd-run --quiet --unit garda-ap-autorollback --on-active="${ROLLBACK_MIN}m" "$SELF" rollback "$B"
+  systemd-run --quiet --unit "garda-ap-switch-$(date +%s)" --collect "$SELF" _switch "$B"
+  say "[OK] perpindahan berjalan di latar belakang (log: $B/switch.log)."
+  say "     SSH lewat WiFi rumah akan putus. Masuk lagi lewat Tailscale (100.67.145.12) atau kabel (IP sama)."
+  say "     Setelah dicek: sudo garda-ap confirm   (kalau tidak, rollback otomatis ${ROLLBACK_MIN} menit)"
+  say "     Rollback manual: sudo bash $B/rollback.sh"
+}
+
+rollback() {
+  local B="${1:-$(cat "$LAST" 2>/dev/null || true)}"
+  [ -n "$B" ] && [ -d "$B" ] || die "folder backup tidak ditemukan"
+  [ -n "$HOME_CON" ] || die "GARDA_HOME_WIFI_CON belum diisi di $ENV; jaringan tidak diubah"
+  say "rollback dari $B (log: $B/rollback.log) ..."
+  rollback_inner "$B" >>"$B/rollback.log" 2>&1
+  say "[OK] rollback selesai"
+}
+
+rollback_inner() {
+  local B="$1"
+  say "[$(date '+%F %T')] rollback dari $B"
+  systemctl stop garda-ap-autorollback.timer >/dev/null 2>&1 || true
+  systemctl disable --now garda-benign.service garda-netem.service garda-dhcp.service >/dev/null 2>&1 || true
+  tc qdisc del dev wlan0 root >/dev/null 2>&1 || true
+  nft delete table ip garda_ap_nat >/dev/null 2>&1 || true
+  nmcli con down "$AP_CON" >/dev/null 2>&1 || true
+  nmcli con delete "$AP_CON" >/dev/null 2>&1 || true
+  nmcli con down "$LAN_CON" >/dev/null 2>&1 || true
+  nmcli con delete "$LAN_CON" >/dev/null 2>&1 || true
+  nmcli con mod "$HOME_CON" connection.autoconnect yes || true
+  if grep -q "^${WIRED_DEFAULT}:.*:yes:" "$B/nm-before.txt" 2>/dev/null; then nmcli con mod "$WIRED_DEFAULT" connection.autoconnect yes || true; fi
+  for i in 1 2 3; do nmcli con up "$HOME_CON" && break; sleep 3; done
+  cp -a "$B/garda.env" "$ENV"
+  key_restore "$B"
+  systemctl restart garda-net
+  systemctl restart garda-ids garda-reports
+  say "[$(date '+%F %T')] rollback selesai"
+}
+
+case "${1:-status}" in
+  check) check ;;
+  apply) apply ;;
+  _switch) do_switch "$2" ;;
+  confirm)
+    systemctl stop garda-ap-autorollback.timer >/dev/null 2>&1 && say "[OK] rollback otomatis dibatalkan" || say "[--] tidak ada rollback otomatis yang menunggu"
+    ;;
+  rollback) rollback "${2:-}" ;;
+  status)
+    nmcli -t -f NAME,DEVICE,STATE con show --active
+    ip -br addr show eth0 2>/dev/null; ip -br addr show wlan0 2>/dev/null
+    systemctl is-active garda-dhcp.service 2>/dev/null | sed 's/^/garda-dhcp: /'
+    systemctl list-timers --all 2>/dev/null | grep garda-ap-autorollback || say "rollback otomatis: tidak menunggu"
+    [ -f "$LAST" ] && say "backup terakhir: $(cat "$LAST")"
+    ;;
+  *) sed -n '2,15p' "$0"; exit 2 ;;
+esac

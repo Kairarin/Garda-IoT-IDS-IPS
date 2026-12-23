@@ -12,6 +12,8 @@
 
 ---
 
+> **Fase 1 (Des 2026):** perbaikan sistem live (Telegram andal, IPS tidak lepas saat serangan, label dataset otomatis, dashboard Wazuh near real-time, installer dengan backup + rollback). Lihat [docs/FASE1.md](docs/FASE1.md).
+
 ## Daftar Isi
 
 1. [Pengenalan Sistem](#1-pengenalan-sistem)
@@ -54,7 +56,9 @@ GARDA-IoT menjawab dua masalah tersebut dengan:
 | Dual-model ML | Random Forest + XGBoost (`edge-server/models/`) |
 | Decision fusion | Sepakat NORMAL → `NORMAL`; sepakat DoS → `DOS INDICATED`; berbeda → `SUSPICIOUS` |
 | State machine 5 status | `NORMAL` → `UNDER MONITORING` → `CONFIRMED DOS ATTACK` → `DOS ATTACK IN PROGRESS` → `RECOVERY MONITORING` |
-| IPS auto-block | Setelah 20 sampel `DOS ATTACK IN PROGRESS`, IP sumber masuk set `blocked_attackers` (60 detik), lalu cooldown 300 detik setelah blokir berakhir (set `cooldown_guard`, timeout 6 menit) |
+| IPS auto-block bertingkat | Setelah 20 sampel `DOS ATTACK IN PROGRESS`, IP sumber masuk set `blocked_attackers`. Durasi naik untuk pelaku berulang dalam 24 jam: **60 detik → 10 menit → 1 jam** (`GARDA_BLOCK_LADDER`), riwayat disimpan di `/var/lib/garda-iot/offenders.json`; memori `cooldown_guard` = durasi blokir + 300 detik |
+| Alasan deteksi (XAI) | Setiap DoS terkonfirmasi (dan yang ditahan gerbang trafik) diberi penjelasan TreeSHAP eksak RF + XGBoost: porsi kontribusi tiap fitur, nilai vs normal, P(DoS). Tampil di Telegram, Wazuh, dan dashboard |
+| MITRE ATT&CK & D3FEND | `DOS_CONFIRMED` ditandai ICS **T0814** Denial of Service + Enterprise **T1499.002**; Auto Block ditandai D3FEND **D3-ITF**. Rule Wazuh 100102/100127 memuat tag MITRE (modul MITRE ATT&CK Wazuh) |
 | Integrasi Wazuh | Log `/var/log/ids_alerts.log` → decoder & rule **100100** (level 12) → Active Response `ids-alert` |
 | Notifikasi Telegram | Pesan per kasus (device, IP sumber, RTT, CPU, rule) + tombol **IGNORE — SKIP AUTO-BLOCK** |
 | Dashboard terminal & CSV | Tampilan 3 panel di terminal dan log 22 kolom per sampel |
@@ -115,6 +119,9 @@ garda-iot/
 ├── edge-server/
 │   ├── server.py                    # IDS/IPS server v7.0 (Flask + Waitress, ML, state machine, IPS, dashboard)
 │   ├── dos_attack.py                # pengujian DoS HTTP terkendali (dijalankan dari namespace ids-attacker)
+│   ├── syn_flood.py                 # uji SYN flood lab (raw socket; penjaga sasaran testbed)
+│   ├── slowloris.py                 # uji slowloris lab (koneksi lambat ditahan; penjaga sasaran testbed)
+│   ├── garda_attack_common.py       # pustaka bersama skrip uji (registrasi, label, penjaga lab)
 │   ├── models/                      # model_rf.pkl, model_xgb.pkl, label_encoder.pkl
 │   ├── requirements.txt             # 10 paket aplikasi & model
 │   └── requirements-lock.txt        # snapshot lengkap virtual environment (25 paket)
@@ -390,7 +397,25 @@ Urutan yang diharapkan:
 5. Setelah serangan berhenti dan 5 sampel normal berturut-turut: `RECOVERY MONITORING` → `NORMAL`.
 6. (Opsional) Tekan **IGNORE** di Telegram untuk melewati auto-block pada kasus tersebut; bila IP sudah terlanjur diblokir, IP dilepas kembali.
 
-> Beri jeda lebih dari 6 menit antarpengujian agar `cooldown_guard` kedaluwarsa.
+> Riwayat pelaku berulang diingat 24 jam, jadi run berikutnya akan diblokir lebih lama (10 menit, lalu 1 jam). Agar setiap run eksperimen mulai dari kondisi yang sama, jalankan `garda-reset-ips` di Pi setelah run selesai (IDS harus `NORMAL`; cek dengan `garda-reset-ips --status`). Untuk ablasi perilaku lama (blokir tetap 60 detik) set `GARDA_BLOCK_LADDER=60` di `/etc/garda-iot/garda.env`. Detail fitur: [docs/FITUR123_XAI_BLOKIR_MITRE.md](docs/FITUR123_XAI_BLOKIR_MITRE.md).
+
+> Untuk mengulang run dengan kondisi awal yang sama, pakai `sudo garda-repeat-runs` (bawaan 10 run). Skrip ini menunggu blokir, sisa koneksi dan trafik penguji habis, menjalankan `garda-reset-ips`, memastikan blokir berikutnya 60 detik, menjalankan `dos_attack.py`, lalu menilai tiap run sah/tidak sah di `~/ids_server/batches/<waktu>/summary.csv`. Run yang sudah ada dinilai dengan `garda-repeat-runs --audit --date <tanggal>` (hanya membaca). Lihat bagian 7 dokumen fitur.
+
+> Label `dos` tetap tercatat selama seluruh run walau serangan sudah diblokir. Sebelum menghitung metrik ML, pisahkan fase dengan `python3 analysis/garda_phase_split.py --date <tanggal> --csv ~/ids_server/dataset_realtime_log.csv` dan pakai hanya baris `use_for` = `ml_attack` / `ml_normal` (lihat bagian 7 dokumen fitur).
+
+> **Jenis trafik uji lain (SYN flood & slowloris).** Selain HTTP flood (`dos_attack.py`), tersedia dua skrip uji lab lain yang berbagi registrasi + label otomatis yang sama (scenario memuat jenis serangan), masing-masing dengan penjaga sasaran yang menolak alamat di luar testbed:
+>
+> ```bash
+> # cek dulu tanpa mengirim apa pun (penjaga sasaran + contoh paket)
+> sudo ip netns exec ids-attacker ~/ids_server/venv/bin/python ~/ids_server/syn_flood.py --dry-run
+> sudo ip netns exec ids-attacker ~/ids_server/venv/bin/python ~/ids_server/slowloris.py --dry-run
+> # SYN flood: laju & durasi terbatas
+> sudo ip netns exec ids-attacker ~/ids_server/venv/bin/python ~/ids_server/syn_flood.py --rate 500 --duration 60 --yes
+> # slowloris: jumlah koneksi & durasi terbatas
+> sudo ip netns exec ids-attacker ~/ids_server/venv/bin/python ~/ids_server/slowloris.py --connections 200 --duration 120 --yes
+> ```
+>
+> Untuk merekam **dataset latih** dengan label bersih, matikan dulu blokir IPS di server (`GARDA_IPS_ENABLED=false` di `garda.env`, lalu mulai ulang `garda-ids`) agar trafik tidak dibuang firewall. Pengulangan otomatis memilih skripnya lewat `--attack` dan melewati reset/blokir lewat `--no-block`, mis. `sudo garda-repeat-runs --attack syn --no-block --runs 10 -- --duration 60` atau `--attack slowloris`. Nyalakan kembali IPS setelah perekaman selesai.
 
 ## 10. Troubleshooting Singkat
 
@@ -413,7 +438,7 @@ Panduan troubleshooting lengkap ada di Bab VII [User Manual](docs/Garda_IoT_User
 - Repositori ini **tidak** memuat kredensial apa pun. Kredensial Wi-Fi, IP lab, token bot Telegram, chat ID, token pengujian IDS, dan konfigurasi lengkap Wazuh Manager disimpan di file lokal yang di-ignore git:
   `firmware/esp32_rtt/config.h`, `/etc/garda-iot/garda.env`, `/etc/ids-telegram.env`, `edge-server/.ids_test_token`.
 - Jangan pernah meng-commit file di atas, termasuk lewat tangkapan layar atau log.
-- `dos_attack.py` hanya untuk pengujian di jaringan lab milik sendiri. Trafik uji baru dikirim setelah registrasi berhasil, dan server hanya menerima registrasi dari IP namespace penguji dengan token yang benar. IPS juga hanya memblokir IP penguji tersebut; IP ESP32, Raspberry Pi, dan Wazuh Manager dilindungi dari pemblokiran.
+- `dos_attack.py`, `syn_flood.py`, dan `slowloris.py` hanya untuk pengujian di jaringan lab milik sendiri. Trafik uji baru dikirim setelah registrasi berhasil, dan server hanya menerima registrasi dari IP namespace penguji dengan token yang benar. IPS juga hanya memblokir IP penguji tersebut; IP ESP32, Raspberry Pi, dan Wazuh Manager dilindungi dari pemblokiran. `syn_flood.py` dan `slowloris.py` menambah **penjaga sasaran**: skrip menolak berjalan bila sasaran bukan alamat privat RFC1918/loopback/link-local, atau tidak terdaftar sebagai perangkat testbed (`GARDA_ESP32_IP` + `GARDA_LAB_TARGETS`). Penjaga ini tidak dapat dimatikan lewat argumen, dan alamat publik tetap ditolak walau ditambahkan ke daftar.
 - Contoh alamat IP di User Manual PDF adalah nilai lab saat pengujian; di repositori ini semua alamat dibaca dari file konfigurasi.
 
 ## 12. Tim

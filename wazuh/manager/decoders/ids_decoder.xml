@@ -1,9 +1,54 @@
+<!--
+  GARDA-IoT decoder untuk /var/log/ids_alerts.log (format teks lama).
+
+  Perbaikan Fase 1 (temuan L13): dua child decoder dengan NAMA BERBEDA
+  membuat Wazuh berhenti di child pertama yang cocok, sehingga baris lama
+  (tanpa case_id) kehilangan srcip/device. Wazuh menjalankan SEMUA child
+  decoder yang bernama sama ("sibling decoders"), jadi sekarang setiap
+  field diambil oleh decoder kecilnya sendiri dan case_id bersifat opsional.
+
+  Event JSON (/var/log/garda-iot/*.jsonl) didekode oleh decoder json bawaan.
+-->
 <decoder name="ids_stateful_parent">
-    <prematch>CONFIRMED_DOS_ATTACK|UNDER_MONITORING|AUTO_BLOCK|MANUAL_BLOCK|RECOVERY_MONITORING</prematch>
+    <prematch>CONFIRMED_DOS_ATTACK|DOS_ATTACK_IN_PROGRESS|UNDER_MONITORING|AUTO_BLOCK|MANUAL_BLOCK|RECOVERY_MONITORING</prematch>
 </decoder>
 
 <decoder name="ids_stateful_fields">
     <parent>ids_stateful_parent</parent>
-    <regex>src_ip=(\S+) rtt_ms=(\S+) cpu_load=(\S+) device=(\S+)</regex>
-    <order>srcip,rtt_ms,cpu_load,device</order>
+    <regex>src_ip=(\S+)</regex>
+    <order>srcip</order>
+</decoder>
+
+<decoder name="ids_stateful_fields">
+    <parent>ids_stateful_parent</parent>
+    <regex>rtt_ms=(\S+)</regex>
+    <order>rtt_ms</order>
+</decoder>
+
+<decoder name="ids_stateful_fields">
+    <parent>ids_stateful_parent</parent>
+    <regex>cpu_load=(\S+)</regex>
+    <order>cpu_load</order>
+</decoder>
+
+<decoder name="ids_stateful_fields">
+    <parent>ids_stateful_parent</parent>
+    <regex>device=(\S+)</regex>
+    <order>device</order>
+</decoder>
+
+<decoder name="ids_stateful_fields">
+    <parent>ids_stateful_parent</parent>
+    <regex>case_id=(\S+)</regex>
+    <order>case_id</order>
+</decoder>
+
+<!-- Fitur 1 (XAI): fitur penyebab utama dari penjelasan SHAP pada baris
+     CONFIRMED_DOS_ATTACK, mis. "xai_top=packet_rate:86,rtt_ms:9".
+     Nama field sengaja BUKAN "xai" (event JSON memakai objek data.xai;
+     tipe berbeda pada nama sama akan bentrok di mapping indexer). -->
+<decoder name="ids_stateful_fields">
+    <parent>ids_stateful_parent</parent>
+    <regex>xai_top=(\S+)</regex>
+    <order>xai_top</order>
 </decoder>

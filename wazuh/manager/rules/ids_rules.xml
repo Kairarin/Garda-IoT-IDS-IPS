@@ -1,10 +1,248 @@
-<group name="ids_stateful,iotdos,">
+<!--
+  GARDA-IoT rules (Fase 1)
+  ========================
+  100100        : alert teks lama dari ids_alerts.log (tetap, dipakai Active Response).
+  100150        : induk semua JSON GARDA (events.jsonl dan telemetry.jsonl).
+  100149        : induk jembatan untuk JSON GARDA yang lebih dulu ditangkap rule
+                  bawaan Suricata 86600 (punya timestamp + event_type).
+  100151        : sampel telemetri (telemetry.jsonl). Level 3
+                  supaya ikut diindeks dan bisa digambar real-time di dashboard Wazuh.
+  100101-100125 : jenis event (anak dari 100149/100150).
+  100126        : Auto Block pelaku berulang (durasi blokir dinaikkan, fitur 2).
+  100127        : korelasi kampanye: >=3 DoS terkonfirmasi dari IP sama dalam 1 jam.
+
+  Fitur 1-3 (XAI, blokir bertingkat, MITRE):
+  - 100102 memuat alasan XAI ($(xai_reason)) dan tag MITRE ATT&CK T1499.002
+    (Endpoint DoS: Service Exhaustion Flood, taktik Impact). Tag ICS T0814
+    tidak ada di database MITRE Wazuh (Enterprise saja), jadi dikirim oleh
+    produsen sebagai field data.mitre.ics.* pada event DOS_CONFIRMED.
+  - Tag MITRE hanya di 100102 dan 100127 (100100 tidak) agar satu insiden
+    tidak dihitung dua kali di modul MITRE ATT&CK Wazuh.
+  - 100121 DOS_CONFIRM_HELD (gerbang bukti trafik) dan 100122 OFFENDER_RESET.
+
+  Perubahan dari versi sebelumnya:
+  - Rule JSON dibatasi ke event GARDA (field producer), tidak lagi menangkap JSON lain.
+  - 100102 (DOS_CONFIRMED) turun ke level 10 agar tidak dobel level-12 dengan 100100.
+  - Event baru: BLOCK_EXTENDED, LABEL_CHANGED, notifikasi lanjutan, dan event umum.
+-->
+<group name="ids_stateful,iotdos,garda_iot,">
 
   <rule id="100100" level="12">
     <decoded_as>ids_stateful_parent</decoded_as>
     <match>CONFIRMED_DOS_ATTACK</match>
-    <description>IoT IDS: Confirmed DoS attack detected from $(srcip) against $(device).</description>
+    <description>GARDA-IoT: Confirmed DoS from $(srcip) against $(device), case $(case_id).</description>
     <group>dos,attack,ids_alert,</group>
+  </rule>
+
+  <!-- ===================== Event JSON ===================== -->
+  <!-- Hanya JSON yang ditulis GARDA (field producer=garda-iot, schema v2). -->
+  <rule id="100150" level="0">
+    <decoded_as>json</decoded_as>
+    <field name="producer">^garda-iot$</field>
+    <description>GARDA-IoT: structured event.</description>
+  </rule>
+
+  <!-- Event GARDA punya field timestamp + event_type, sehingga rule bawaan
+       Suricata 86600 (decoded_as json + timestamp + event_type) menang lebih
+       dulu dan 100150 tidak pernah dievaluasi. Rule jembatan ini menangkap
+       event GARDA di bawah 86600; Suricata asli (tanpa producer) tetap ke 86601. -->
+  <rule id="100149" level="0">
+    <if_sid>86600</if_sid>
+    <field name="producer">^garda-iot$</field>
+    <description>GARDA-IoT: structured event (via JSON base rule 86600).</description>
+  </rule>
+
+  <rule id="100151" level="3">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_type">^telemetry$</field>
+    <description>GARDA-IoT telemetry: $(final_state) rtt=$(rtt_ms)ms pps=$(packet_rate_pps)</description>
+    <group>garda_telemetry,</group>
+  </rule>
+
+  <rule id="100101" level="5">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^ANOMALY_DETECTED$</field>
+    <description>GARDA-IoT: Anomaly detected for case $(case_id).</description>
+    <group>garda_anomaly,</group>
+  </rule>
+
+  <rule id="100102" level="10">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^DOS_CONFIRMED$</field>
+    <description>GARDA-IoT: DoS confirmed from $(src_ip), case $(case_id). XAI: $(xai_reason)</description>
+    <mitre>
+      <id>T1499.002</id>
+    </mitre>
+    <group>dos,attack,garda_confirmed,</group>
+  </rule>
+
+  <rule id="100103" level="10">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^AUTO_BLOCK$</field>
+    <description>GARDA-IoT: nftables auto-block succeeded for $(src_ip) for $(block_duration_seconds)s, case $(case_id).</description>
+    <group>garda_firewall,garda_action,</group>
+  </rule>
+
+  <!-- Fitur 2: pelaku berulang diblokir lagi dengan durasi yang dinaikkan. -->
+  <rule id="100126" level="12">
+    <if_sid>100103</if_sid>
+    <field name="escalated">^true$</field>
+    <description>GARDA-IoT: Repeat offender $(src_ip) re-blocked for $(block_duration_seconds)s (strike $(offender_strike) within $(offender_window_hours)h), case $(case_id).</description>
+    <group>garda_firewall,garda_action,garda_repeat_offender,</group>
+  </rule>
+
+  <rule id="100104" level="12">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^AUTO_BLOCK_FAILED$</field>
+    <description>GARDA-IoT: nftables auto-block failed for $(src_ip), case $(case_id).</description>
+    <group>garda_firewall,garda_failure,</group>
+  </rule>
+
+  <rule id="100105" level="5">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^TELEGRAM_ALERT_SENT$</field>
+    <description>GARDA-IoT: Telegram alert sent for case $(case_id).</description>
+    <group>garda_notification,</group>
+  </rule>
+
+  <rule id="100106" level="8">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^TELEGRAM_ALERT_FAILED$</field>
+    <description>GARDA-IoT: Telegram alert delivery failed for case $(case_id).</description>
+    <group>garda_notification,garda_failure,</group>
+  </rule>
+
+  <rule id="100107" level="5">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^IGNORE_APPLIED$</field>
+    <description>GARDA-IoT: Operator IGNORE successfully applied for case $(case_id).</description>
+    <group>garda_operator_action,garda_action,</group>
+  </rule>
+
+  <rule id="100108" level="8">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^IGNORE_FAILED$</field>
+    <description>GARDA-IoT: Operator IGNORE request failed for case $(case_id).</description>
+    <group>garda_operator_action,garda_failure,</group>
+  </rule>
+
+  <rule id="100109" level="4">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^EXPIRED_NO_ACTION$</field>
+    <description>GARDA-IoT: Operator decision window expired without a recorded callback for case $(case_id).</description>
+    <group>garda_operator_action,garda_action,</group>
+  </rule>
+
+  <rule id="100110" level="5">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^UNBLOCK_APPLIED$</field>
+    <description>GARDA-IoT: Firewall unblock applied for case $(case_id).</description>
+    <group>garda_firewall,garda_operator_action,garda_action,</group>
+  </rule>
+
+  <rule id="100111" level="4">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^BLOCK_EXPIRED$</field>
+    <description>GARDA-IoT: nftables block timeout elapsed for case $(case_id).</description>
+    <group>garda_firewall,garda_action,</group>
+  </rule>
+
+  <rule id="100112" level="3">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^RECOVERY_COMPLETE$</field>
+    <description>GARDA-IoT: IDS recovery completed for case $(case_id).</description>
+    <group>garda_recovery,</group>
+  </rule>
+
+  <rule id="100113" level="5">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^IGNORE_REQUEST$</field>
+    <description>GARDA-IoT: Operator requested IGNORE for case $(case_id).</description>
+    <group>garda_operator_action,</group>
+  </rule>
+
+  <rule id="100114" level="6">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^BLOCK_NO_LONGER_ACTIVE$</field>
+    <description>GARDA-IoT: nftables block is no longer active; cause is not proven, case $(case_id).</description>
+    <group>garda_firewall,</group>
+  </rule>
+
+  <rule id="100115" level="8">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^CASE_INTERRUPTED_BY_RESTART$</field>
+    <description>GARDA-IoT: Case $(case_id) was interrupted by server restart before recovery was recorded.</description>
+    <group>garda_system,garda_failure,</group>
+  </rule>
+
+  <rule id="100116" level="4">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^TELEGRAM_POLL_ERROR$|^TELEGRAM_ERROR$</field>
+    <description>GARDA-IoT: Telegram controller error ($(detail)).</description>
+    <group>garda_notification,garda_failure,</group>
+  </rule>
+
+  <rule id="100117" level="7">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^BLOCK_EXTENDED$</field>
+    <description>GARDA-IoT: Block extended, attacker $(src_ip) still sending $(dropped_pps) pps, case $(case_id).</description>
+    <group>garda_firewall,garda_action,</group>
+  </rule>
+
+  <rule id="100118" level="3">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^LABEL_CHANGED$</field>
+    <description>GARDA-IoT: Experiment label changed to $(label) (run $(run_id)).</description>
+    <group>garda_experiment,</group>
+  </rule>
+
+  <rule id="100119" level="3">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^TELEGRAM_FOLLOWUP_SENT$|^TELEGRAM_CONTROLLER_STARTED$</field>
+    <description>GARDA-IoT: $(event_name) for case $(case_id).</description>
+    <group>garda_notification,</group>
+  </rule>
+
+  <rule id="100120" level="6">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^TELEGRAM_ALERT_DEFERRED$</field>
+    <description>GARDA-IoT: Telegram alert deferred to outbox for case $(case_id).</description>
+    <group>garda_notification,</group>
+  </rule>
+
+  <!-- Gerbang bukti trafik menahan konfirmasi ML (mis. WiFi lambat). -->
+  <rule id="100121" level="5">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^DOS_CONFIRM_HELD$</field>
+    <description>GARDA-IoT: DoS confirmation held, no ingress traffic to device (ML reason: $(xai_reason)), case $(case_id).</description>
+    <group>garda_gate,</group>
+  </rule>
+
+  <rule id="100122" level="5">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">^OFFENDER_RESET$</field>
+    <description>GARDA-IoT: Offender history for $(src_ip) reset by operator ($(reason), $(removed_strikes) strikes removed).</description>
+    <group>garda_operator_action,garda_action,</group>
+  </rule>
+
+  <!-- Korelasi: serangan berulang/putus-sambung dari IP yang sama. -->
+  <rule id="100127" level="13" frequency="3" timeframe="3600">
+    <if_matched_sid>100102</if_matched_sid>
+    <same_field>src_ip</same_field>
+    <field name="src_ip" negate="yes">^unknown$</field>
+    <description>GARDA-IoT: Repeated DoS campaign, $(src_ip) confirmed 3 times within 1 hour (pulsing attack), case $(case_id).</description>
+    <mitre>
+      <id>T1499.002</id>
+    </mitre>
+    <group>dos,attack,garda_confirmed,garda_correlation,</group>
+  </rule>
+
+  <!-- Event lain (STATE_TRANSITION, ANOMALY_CLEARED, ...) tetap diindeks untuk timeline. -->
+  <rule id="100125" level="3">
+    <if_sid>100149, 100150</if_sid>
+    <field name="event_name">\.+</field>
+    <description>GARDA-IoT: $(event_name) case $(case_id).</description>
+    <group>garda_event,</group>
   </rule>
 
 </group>

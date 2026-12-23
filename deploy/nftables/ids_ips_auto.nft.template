@@ -1,18 +1,28 @@
 # GARDA-IoT · table firewall IPS
-# Dibuat otomatis oleh deploy/scripts/setup_nftables.sh (placeholder __ESP32_IP__ diganti dari garda.env).
+# Dibuat otomatis oleh deploy/scripts/setup_nftables.sh (placeholder diganti dari garda.env).
+#
+#  blocked_attackers : IP yang sedang diblokir (timeout diatur server.py).
+#  cooldown_guard    : memori "pelaku berulang". IP yang baru diblokir lalu
+#                      menyerang lagi langsung diblokir ulang.
+#  garda_observe     : menghitung paket penguji -> ESP32 (bukti atribusi IP).
+#  garda_drop        : menghitung paket yang dibuang (dipakai watchdog untuk
+#                      memperpanjang blokir selama serangan masih berjalan).
 table inet ids_ips_auto {
 	set blocked_attackers {
 		type ipv4_addr
+		flags timeout
 		timeout 1m
 	}
 
 	set cooldown_guard {
 		type ipv4_addr
+		flags timeout
 		timeout 6m
 	}
 
 	chain forward {
 		type filter hook forward priority filter - 10; policy accept;
-		iifname "__HOST_VETH__" oifname "__LAN_IF__" ip saddr @blocked_attackers ip daddr __ESP32_IP__ counter drop
+		iifname "__HOST_VETH__" oifname "__LAN_IF__" ip daddr __ESP32_IP__ counter comment "garda_observe"
+		iifname "__HOST_VETH__" oifname "__LAN_IF__" ip saddr @blocked_attackers ip daddr __ESP32_IP__ counter drop comment "garda_drop"
 	}
 }

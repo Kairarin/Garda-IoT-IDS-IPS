@@ -1,0 +1,21 @@
+# GARDA-IoT · DHCP untuk access point GARDA-EDGE (wlan0, dataset v2).
+# ESP32 memakai IP statis 10.77.0.76; DHCP hanya untuk HP/laptop yang ikut
+# tersambung (skenario "WiFi sibuk"). DNS server dnsmasq dimatikan (port=0).
+[Unit]
+Description=GARDA-IoT DHCP untuk access point GARDA-EDGE
+After=NetworkManager.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStartPre=/opt/garda-iot/deploy/scripts/setup_ap_nat.sh
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/dev/null --port=0 \
+  --interface=wlan0 --bind-dynamic --except-interface=lo \
+  --dhcp-range=10.77.0.100,10.77.0.199,255.255.255.0,12h \
+  --dhcp-option=3,10.77.0.1 --dhcp-option=6,1.1.1.1,8.8.8.8 \
+  --dhcp-leasefile=/var/lib/misc/garda-dnsmasq.leases --pid-file=/run/garda-dnsmasq.pid
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

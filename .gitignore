@@ -1,5 +1,6 @@
 # --- Rahasia & konfigurasi lokal (JANGAN di-commit) ---
 firmware/esp32_rtt/config.h
+secrets/
 .ids_test_token
 **/.ids_test_token
 *.env
